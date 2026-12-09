@@ -1,0 +1,105 @@
+ipcprobe
+-- shared mappings
+mmap anon PRIVATE rw                     ok errno=0 (No error)
+mmap anon SHARED rw                      ok errno=0 (No error)
+mmap anon SHARED r                       ok errno=0 (No error)
+open map file                            ret=7 errno=0 (No error)
+ftruncate map file                       ret=0 errno=0 (No error)
+mmap file SHARED rw                      ok errno=0 (No error)
+mmap file SHARED r                       ok errno=0 (No error)
+mmap file PRIVATE rw                     ok errno=0 (No error)
+mmap file PRIVATE r                      ok errno=0 (No error)
+open /system_tmp file                    ret=7 errno=0 (No error)
+ftruncate /system_tmp file               ret=0 errno=0 (No error)
+mmap /system_tmp SHARED rw               ok errno=0 (No error)
+shm_open(SHM_ANON)                       ret=7 errno=0 (No error)
+ftruncate shm                            ret=0 errno=0 (No error)
+mmap shm SHARED rw                       ok errno=0 (No error)
+shm_open(named)                          ret=7 errno=0 (No error)
+ftruncate named shm                      ret=0 errno=0 (No error)
+mmap named shm SHARED rw                 ok errno=0 (No error)
+-- AF_UNIX
+socket(AF_UNIX, STREAM)                  ret=7 errno=0 (No error)
+socket(AF_UNIX, DGRAM)                   ret=8 errno=0 (No error)
+socketpair(AF_UNIX, STREAM)              ret=0 errno=0 (No error)
+pipe                                     ret=0 errno=0 (No error)
+mkfifo                                   ret=45 errno=0 (No error)
+-- network info
+getifaddrs                               ret=0 errno=0 (No error)
+  if eth0     fam=18 flags=0x49108843 -
+  if eth0     fam=28 flags=0x49108843 fe80::ea6e:3aff:fe7c:89bc
+  if eth0     fam=2 flags=0x49108843 10.0.0.148
+  if lo0      fam=18 flags=0x40108049 -
+  if lo0      fam=2 flags=0x40108049 127.0.0.1
+  if lo0      fam=28 flags=0x40108049 ::1
+  if wlan0    fam=18 flags=0x40108802 -
+  if wlan1    fam=18 flags=0x50108802 -
+if_nametoindex(lo0)                      ret=2 errno=0 (No error)
+net.inet.tcp.pcblist                     ret=-1 len=0 errno=2 (No such file or directory)
+net.inet.udp.pcblist                     ret=-1 len=0 errno=2 (No such file or directory)
+net.inet.tcp.stats                       ret=-1 len=0 errno=2 (No such file or directory)
+net.inet.ip.stats                        ret=-1 len=0 errno=2 (No such file or directory)
+net.inet.ip.forwarding                   ret=0 len=4 errno=0 (No error)
+net.inet.ip.ttl                          ret=-1 len=0 errno=2 (No such file or directory)
+kern.hostname                            ret=0 len=1 errno=0 (No error)
+gethostname                              ret=0 errno=0 (No error)
+  hostname=''
+uname                                    ret=0 errno=0 (No error)
+  uname sys='FreeBSD' node='' rel='0.0-prototype'
+-- dlopen/dlsym
+dlopen(NULL) = 880000b60 
+  dlsym(getpid) = 8000005b0
+dlopen(libc.so.7) = 0 error_code=0xffffffff
+dlopen(libc.so) = 0 error_code=0xffffffff
+dlopen(libc) = 0 error_code=0xffffffff
+dlopen(libkernel.sprx) = 88002f380 
+  dlsym(getpid) = 8000005b0
+dlopen(libSceLibcInternal.sprx) = 88002f820 
+  dlsym(getpid) = 0
+dlsym(RTLD_DEFAULT, getpid) = 8000005b0  (real 8000005b0)
+dlsym(RTLD_SELF, strlen) = 0 (real 8000ac780)
+-- msync
+msync file MS_SYNC                       ret=0 errno=0 (No error)
+msync file MS_ASYNC                      ret=0 errno=0 (No error)
+msync file MS_INVALIDATE                 ret=-1 errno=16 (Device busy)
+msync file MS_SYNC|MS_INVALIDATE         ret=-1 errno=16 (Device busy)
+msync anon MS_SYNC                       ret=0 errno=0 (No error)
+msync anon MS_SYNC|MS_INVALIDATE         ret=-1 errno=16 (Device busy)
+-- AF_UNIX paths
+bind /data/dotnet/tmp/ipcprobe.sock      ret=-1 errno=45 (Operation not supported)
+  listen                                 ret=-1 errno=39 (Destination address required)
+  connect                                ret=-1 errno=2 (No such file or directory)
+  accept ret=-1 errno=22
+bind /system_tmp/ipcprobe.sock           ret=0 errno=0 (No error)
+  listen                                 ret=0 errno=0 (No error)
+  connect                                ret=0 errno=0 (No error)
+  accept ret=15 errno=0
+  send                                   ret=3 errno=0 (No error)
+  recv                                   ret=3 errno=0 (No error)
+bind /data/ipcprobe.sock                 ret=-1 errno=45 (Operation not supported)
+  listen                                 ret=-1 errno=39 (Destination address required)
+  connect                                ret=-1 errno=2 (No such file or directory)
+  accept ret=-1 errno=22
+socketpair send                          ret=3 errno=0 (No error)
+socketpair recv                          ret=3 errno=0 (No error)
+-- process-shared mutex
+mutexattr_init                           ret=0 errno=0 (No error)
+mutexattr_setpshared(SHARED)             ret=22 errno=0 (No error)
+mutexattr_settype(RECURSIVE)             ret=0 errno=0 (No error)
+mutex_init (shared, recursive)           ret=0 errno=0 (No error)
+mutex_lock                               ret=0 errno=0 (No error)
+mutex_unlock                             ret=0 errno=0 (No error)
+mutex_init (shared only)                 ret=0 errno=0 (No error)
+mutex_lock (shared only)                 ret=0 errno=0 (No error)
+mutex_unlock (shared only)               ret=0 errno=0 (No error)
+-- flock (named mutex)
+open dir                                 ret=15 errno=0 (No error)
+flock dir LOCK_EX                        ret=0 errno=0 (No error)
+flock dir LOCK_UN                        ret=0 errno=0 (No error)
+flock dir LOCK_SH|LOCK_NB                ret=0 errno=0 (No error)
+open lock file                           ret=15 errno=0 (No error)
+flock file LOCK_SH|LOCK_NB               ret=0 errno=0 (No error)
+flock file LOCK_EX|LOCK_NB               ret=0 errno=0 (No error)
+fchmod 0666                              ret=0 errno=0 (No error)
+ftruncate 16384                          ret=0 errno=0 (No error)
+mmap lock file SHARED ok errno=0

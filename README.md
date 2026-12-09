@@ -4,8 +4,9 @@ Goal: run ordinary, framework-dependent .NET 10 apps (first a console app, then 
 PS5's own OS, not NativeAOT and not Linux. Console: CFI-1216A, FW 13.60, onionHEN + kstuff, Payload Manager.
 
 **Status (2026-12-09): working.** A console app and an ASP.NET Core minimal-API app run on the PS5 under CoreCLR
-with the JIT, and Kestrel serves the LAN at about 1000 req/s. How to build and run it, the list of runtime changes,
-and the known gaps are in `port/README.md`.
+with the JIT, and Kestrel serves the LAN at about 1000 req/s. 82 of 84 platform conformance checks pass, including
+TLS/HTTPS (static OpenSSL), full globalization (static ICU), time zones and FileSystemWatcher. How to build and run
+it, the list of runtime changes, and the known gaps are in `port/README.md`.
 
 | File | What |
 |---|---|
@@ -16,6 +17,7 @@ and the known gaps are in `port/README.md`.
 | `native/probes/` | Capability probes (C++ payloads) and their raw results |
 | `port/` | The CoreCLR port itself (see `port/README.md`) |
 | `samples/hello`, `samples/web`, `samples/webprobe` | Console test app, ASP.NET Core demo, step-by-step ASP.NET probe |
+| `samples/conformance` | 84 platform checks (crypto, TLS, ICU, time zones, IO, FSW, MMF, sockets, IPC, interop...) run on the console |
 
 ## Decisions
 
@@ -43,7 +45,10 @@ and the known gaps are in `port/README.md`.
 | CPUs | `sysconf` = 16, but payloads may only run on **5 CPUs** (mask `0xea00`, per PS5LM); `cpuset_getaffinity` → `ERANGE` with the SDK's `cpuset_t` | Fix the cpuset size; `ProcessorCount` = real mask |
 | Process | `kern.proc.pathname` and `KERN_PROC_PID` fail; `environ` empty; stdin may be closed; `exit` from `main` lingers, `_exit` works | Host passes paths/env, reopens fds 0–2, exits with `_exit` |
 | Threads | Default pthread stack is **64 KiB** (main thread 2 MiB); bounds via `pthread_attr_get_np` are correct | Runtime default stack 1.5 MiB |
-| Files | `F_DUPFD_CLOEXEC` → EOPNOTSUPP; no inotify | `dup` + `FD_CLOEXEC`; no config reload-on-change |
+| Files | `F_DUPFD_CLOEXEC` → EOPNOTSUPP; no inotify; `futimens`/`utimensat`/`posix_fallocate`/`mkfifo` are broken stubs (garbage return, errno 0); `msync(MS_INVALIDATE)` → EBUSY | `dup` + `FD_CLOEXEC`; inotify emulated by polling; `futimes`; `msync` retried without `MS_INVALIDATE` |
+| IPC | AF_UNIX sockets bind on `/system_tmp` (tmpfs), not on `/data` (EOPNOTSUPP); no robust or process-shared pthread mutexes | Named pipes in `/system_tmp/dotnet-pipes` |
+| Process | `KERN_PROC_PROC` works, `KERN_PROC_ALL`/`PATHNAME`/`INC_THREAD` don't; kernel `kinfo_proc` is 1096 bytes (SDK 1088); no `net.inet.*.pcblist` | Process info via `KERN_PROC_PROC`/`KERN_PROC_PID`, stride from `ki_structsize` |
+| Environment | No `/tmp`, `/etc` (hosts, resolv.conf, localtime, ssl), `/usr/share/zoneinfo`, `HOME`, host name; `dlopen("libc…")` fails but `dlopen(NULL)` resolves libkernel exports | Host sets TMPDIR/HOME/TZDIR/TZ/LANG/SSL_CERT_FILE/ICU_DATA/HOSTNAME; data uploaded by `deploy.py data`; libc P/Invokes via `dlopen(NULL)` |
 | Files/net/time | `/data` FS ops, kqueue, TCP on LAN, IPv6/Unix sockets, monotonic clock, `/dev/urandom`: all OK | — |
 | Toolchain | `-femulated-tls` (thread_local → `__emutls`), `-fno-plt`, PS-family 2-byte `wchar_t`, FreeBSD 11.4 libc | Avoid newer-FreeBSD APIs or shim them |
 | Native title (later) | ~12 GiB direct + 448 MiB flexible; `mmap` fails in the sandbox; `exit()` → SIGSYS; some SDK stubs resolve to null (PS5LM `docs/CONSOLE.md`) | Separate host variant, if ever |

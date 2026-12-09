@@ -203,16 +203,17 @@ index 4be3bbe8b..ba5753909 100644
  endif()
 diff --git a/src/coreclr/hosts/ps5host/CMakeLists.txt b/src/coreclr/hosts/ps5host/CMakeLists.txt
 new file mode 100644
-index 000000000..1eafa4eb8
+index 000000000..1773d195f
 --- /dev/null
 +++ b/src/coreclr/hosts/ps5host/CMakeLists.txt
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,38 @@
 +# PS5 payload host: one static ELF with the runtime, the JIT and the native library shims.
 +project(ps5host)
 +
-+add_executable_clr(ps5host ps5host.cpp ps5compat.c)
++add_executable_clr(ps5host ps5host.cpp ps5env.cpp runtimeconfig.cpp ps5compat.c)
 +
-+# Same native libs the single-file host links on Unix, minus GSSAPI/OpenSSL (not available on PS5).
++# Same native libs the single-file host links on Unix, minus GSSAPI (not available on PS5).
++# OpenSSL is linked statically (port/thirdparty/openssl).
 +target_link_libraries(ps5host PRIVATE
 +    coreclr_static
 +    gcinfo
@@ -220,10 +221,15 @@ index 000000000..1eafa4eb8
 +    System.Native-Static
 +    System.IO.Compression.Native-Static
 +    System.Globalization.Native-Static
++    ${PS5_ICU_LIBRARIES}
++    System.Security.Cryptography.Native.OpenSsl-Static
++    ${OPENSSL_SSL_LIBRARY}
++    ${OPENSSL_CRYPTO_LIBRARY}
 +    coreclrpal_dac
 +    corguids
 +    dbgutil
 +    nativeresourcestring
++    SceSystemService  # console settings: language, time zone (ps5env.cpp)
 +)
 +
 +include(${CLR_SRC_NATIVE_DIR}/libs/System.IO.Compression.Native/extra_libs.cmake)
@@ -342,12 +348,198 @@ index 000000000..38b2b2f51
 +    info.dlpi_phnum = ehdr->e_phnum;
 +    return callback(&info, sizeof(info), data);
 +}
+diff --git a/src/coreclr/hosts/ps5host/ps5env.cpp b/src/coreclr/hosts/ps5host/ps5env.cpp
+new file mode 100644
+index 000000000..2850f17b4
+--- /dev/null
++++ b/src/coreclr/hosts/ps5host/ps5env.cpp
+@@ -0,0 +1,152 @@
++#include "ps5env.h"
++
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++
++// libSceSystemService: the console's system settings.
++extern "C" int sceSystemServiceParamGetInt(int paramId, int* value);
++
++namespace
++{
++    // SCE_SYSTEM_SERVICE_PARAM_ID_*
++    const int kParamLanguage = 1;
++    const int kParamTimeZoneMinutes = 4;
++    const int kParamSummerTime = 5;
++
++    // SCE_SYSTEM_PARAM_LANG_* in order.
++    const char* const kLanguages[] = {
++        "ja-JP", "en-US", "fr-FR", "es-ES", "de-DE", "it-IT", "nl-NL", "pt-PT", "ru-RU", "ko-KR",
++        "zh-TW", "zh-CN", "fi-FI", "sv-SE", "da-DK", "nb-NO", "pl-PL", "pt-BR", "en-GB", "tr-TR",
++        "es-419", "ar-AE", "fr-CA", "cs-CZ", "hu-HU", "el-GR", "ro-RO", "th-TH", "vi-VN", "id-ID",
++        "uk-UA",
++    };
++
++    bool IsSet(const char* name)
++    {
++        const char* v = getenv(name);
++        return v != nullptr && v[0] != '\0';
++    }
++
++    void SetDefault(const char* name, const std::string& value, const char* why, std::vector<std::string>& log)
++    {
++        if (IsSet(name))
++        {
++            log.push_back(std::string(name) + "=" + getenv(name) + " (from config)");
++            return;
++        }
++        setenv(name, value.c_str(), 1);
++        log.push_back(std::string(name) + "=" + value + " (" + why + ")");
++    }
++
++    // Etc/GMT zones have inverted signs: UTC+1 is Etc/GMT-1. Only whole-hour offsets have one.
++    std::string ZoneForOffset(int minutes)
++    {
++        if (minutes == 0)
++            return "Etc/UTC";
++        if (minutes % 60 != 0 || minutes < -12 * 60 || minutes > 14 * 60)
++            return std::string();
++        int hours = minutes / 60;
++        char buf[32];
++        snprintf(buf, sizeof(buf), "Etc/GMT%c%d", hours > 0 ? '-' : '+', hours > 0 ? hours : -hours);
++        return buf;
++    }
++
++    void DefaultTimeZone(const PlatformSettings& s, std::vector<std::string>& log)
++    {
++        if (!s.timeZone.empty())
++        {
++            SetDefault("TZ", s.timeZone, "config timezone", log);
++            return;
++        }
++        int offset = 0, summer = 0;
++        if (sceSystemServiceParamGetInt(kParamTimeZoneMinutes, &offset) != 0)
++        {
++            log.push_back("TZ unset (system time zone unavailable): local time is UTC");
++            return;
++        }
++        sceSystemServiceParamGetInt(kParamSummerTime, &summer);
++        int effective = offset + (summer != 0 ? 60 : 0);
++        std::string zone = ZoneForOffset(effective);
++        char why[96];
++        snprintf(why, sizeof(why), "console offset %+d min%s; fixed offset, set timezone= for DST rules", offset,
++                 summer != 0 ? " + summer time" : "");
++        if (zone.empty())
++            log.push_back(std::string("TZ unset: no Etc zone for ") + why);
++        else
++            SetDefault("TZ", zone, why, log);
++    }
++
++    void DefaultCulture(const PlatformSettings& s, std::vector<std::string>& log)
++    {
++        std::string culture = s.culture;
++        const char* why = "config culture";
++        int language = -1;
++        if (culture.empty() && sceSystemServiceParamGetInt(kParamLanguage, &language) == 0 && language >= 0 &&
++            language < (int)(sizeof(kLanguages) / sizeof(kLanguages[0])))
++        {
++            culture = kLanguages[language];
++            why = "console system language";
++        }
++        if (culture.empty())
++            return;
++        // .NET maps LANG=de_DE.UTF-8 to de-DE.
++        std::string lang = culture;
++        for (char& c : lang)
++            if (c == '-')
++                c = '_';
++        SetDefault("LANG", lang + ".UTF-8", why, log);
++    }
++}
++
++bool PathExists(const std::string& path)
++{
++    struct stat st;
++    return stat(path.c_str(), &st) == 0;
++}
++
++void ApplyPlatformDefaults(const PlatformSettings& s, std::vector<std::string>& log)
++{
++    // No /tmp on the console; Path.GetTempPath, named mutexes and pipes need one.
++    std::string tmp = s.tmpDir.empty() ? s.root + "/tmp" : s.tmpDir;
++    if (mkdir(tmp.c_str(), 0777) != 0 && errno != EEXIST)
++        log.push_back("cannot create " + tmp + ": " + strerror(errno));
++    SetDefault("TMPDIR", tmp, "no /tmp on the console", log);
++
++    // No home directory: the X509 CurrentUser stores (used by SslStream servers), .NET user secrets and other per-user
++    // data live under HOME.
++    std::string home = s.root + "/home";
++    if (getenv("HOME") == nullptr || getenv("HOME")[0] == '\0')
++    {
++        if (mkdir(home.c_str(), 0777) != 0 && errno != EEXIST)
++            log.push_back("cannot create " + home + ": " + strerror(errno));
++        SetDefault("HOME", home, "no home directory on the console", log);
++    }
++
++    // No /usr/share/zoneinfo: TimeZoneInfo reads TZDIR.
++    std::string zoneinfo = s.root + "/zoneinfo";
++    if (PathExists(zoneinfo))
++        SetDefault("TZDIR", zoneinfo, "bundled tzdata", log);
++    DefaultTimeZone(s, log);
++    DefaultCulture(s, log);
++
++    // ICU data archive (icudt*.dat) for globalization; without it the host runs globalization-invariant.
++    std::string icu = s.root + "/icu";
++    if (PathExists(icu))
++        SetDefault("ICU_DATA", icu, "bundled ICU data", log);
++
++    // Unix domain sockets can be bound on the system tmpfs but not on /data, where TMPDIR is: named pipes go there.
++    std::string pipes = "/system_tmp/dotnet-pipes";
++    if (PathExists("/system_tmp") && (mkdir(pipes.c_str(), 0777) == 0 || errno == EEXIST))
++        SetDefault("DOTNET_NAMED_PIPE_DIR", pipes, "no Unix sockets on /data", log);
++
++    // The console has no host name; Environment.MachineName and Dns.GetHostName read HOSTNAME (System.Native).
++    SetDefault("HOSTNAME", s.hostName.empty() ? "ps5" : s.hostName, "console has no host name", log);
++
++    // No /etc/ssl: OpenSSL reads the CA bundle from SSL_CERT_FILE.
++    std::string certs = s.root + "/ssl/cert.pem";
++    if (PathExists(certs))
++        SetDefault("SSL_CERT_FILE", certs, "bundled CA certificates", log);
++}
+diff --git a/src/coreclr/hosts/ps5host/ps5env.h b/src/coreclr/hosts/ps5host/ps5env.h
+new file mode 100644
+index 000000000..a8db3e797
+--- /dev/null
++++ b/src/coreclr/hosts/ps5host/ps5env.h
+@@ -0,0 +1,22 @@
++// Platform defaults for a PS5 payload: what a FreeBSD process would find in /tmp, /usr/share/zoneinfo, /etc/ssl
++// and the locale environment, but a payload does not.
++#pragma once
++
++#include <string>
++#include <vector>
++
++struct PlatformSettings
++{
++    std::string root;      // runtime root on the console, e.g. /data/dotnet
++    std::string tmpDir;    // TMPDIR; default <root>/tmp
++    std::string timeZone;  // IANA id for TZ; default from the console's settings
++    std::string culture;   // e.g. de-DE, sets LANG; default from the console's system language
++    std::string hostName;  // HOSTNAME (Environment.MachineName); default "ps5"
++};
++
++// Sets TMPDIR, HOME, TZDIR, TZ, LANG, ICU_DATA, DOTNET_NAMED_PIPE_DIR, HOSTNAME and SSL_CERT_FILE unless they are already set (config env.X entries win), creating
++// the temp directory. Appends one human-readable line per decision to `log`.
++void ApplyPlatformDefaults(const PlatformSettings& settings, std::vector<std::string>& log);
++
++// True if `path` is an existing directory/file.
++bool PathExists(const std::string& path);
 diff --git a/src/coreclr/hosts/ps5host/ps5host.cpp b/src/coreclr/hosts/ps5host/ps5host.cpp
 new file mode 100644
-index 000000000..7c8373200
+index 000000000..92cc34feb
 --- /dev/null
 +++ b/src/coreclr/hosts/ps5host/ps5host.cpp
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,394 @@
 +// Licensed to the .NET Foundation under one or more agreements.
 +// The .NET Foundation licenses this file to you under the MIT license.
 +
@@ -365,6 +557,10 @@ index 000000000..7c8373200
 +//   log_tcp=10.0.0.10:5555                   send stdout/stderr to this TCP sink (optional)
 +//   log_listen=5100                          or: listen here and wait log_wait_s seconds for a log client
 +//   log_file=/data/dotnet/logs/ps5host.log   otherwise (or if the TCP connect fails) append here
++//   tmp_dir=/data/dotnet/tmp                TMPDIR (default <root>/tmp; root = parent of the first framework folder)
++//   timezone=Europe/Vienna                   TZ (default: the console's offset as an Etc/GMT zone)
++//   culture=de-DE                            LANG (default: the console's system language)
++//   hostname=ps5                             HOSTNAME, i.e. Environment.MachineName (the console has none)
 +//   env.NAME=value                           set an environment variable before starting the runtime
 +//   prop.NAME=value                          extra runtime property (AppContext switch)
 +//   arg=...                                  argument passed to Main (repeatable)
@@ -386,9 +582,12 @@ index 000000000..7c8373200
 +#include <vector>
 +
 +#include "coreclrhost.h"
++#include "ps5env.h"
++#include "runtimeconfig.h"
 +
 +extern "C" const void* SystemResolveDllImport(const char* name);
 +extern "C" const void* CompressionResolveDllImport(const char* name);
++extern "C" const void* CryptoResolveDllImport(const char* name);
 +
 +namespace
 +{
@@ -409,6 +608,10 @@ index 000000000..7c8373200
 +        unsigned long memoryMb = kDefaultMemoryMb;
 +        unsigned long heapHardLimitMb = kDefaultHeapHardLimitMb;
 +        unsigned long gcRegionRangeMb = 0;
++        std::string tmpDir;
++        std::string timeZone;
++        std::string culture;
++        std::string hostName;
 +        std::vector<std::pair<std::string, std::string>> env;
 +        std::vector<std::pair<std::string, std::string>> props;
 +        std::vector<std::string> args;
@@ -450,6 +653,10 @@ index 000000000..7c8373200
 +            else if (key == "heap_hard_limit_mb") cfg.heapHardLimitMb = strtoul(value.c_str(), nullptr, 10);
 +            else if (key == "gc_region_range_mb") cfg.gcRegionRangeMb = strtoul(value.c_str(), nullptr, 10);
 +            else if (key == "arg") cfg.args.push_back(value);
++            else if (key == "tmp_dir") cfg.tmpDir = value;
++            else if (key == "timezone") cfg.timeZone = value;
++            else if (key == "culture") cfg.culture = value;
++            else if (key == "hostname") cfg.hostName = value;
 +            else if (key.compare(0, 4, "env.") == 0) cfg.env.emplace_back(key.substr(4), value);
 +            else if (key.compare(0, 5, "prop.") == 0) cfg.props.emplace_back(key.substr(5), value);
 +        }
@@ -582,6 +789,8 @@ index 000000000..7c8373200
 +            return SystemResolveDllImport(entryPointName);
 +        if (strcmp(libraryName, "libSystem.IO.Compression.Native") == 0)
 +            return CompressionResolveDllImport(entryPointName);
++        if (strcmp(libraryName, "libSystem.Security.Cryptography.Native.OpenSsl") == 0)
++            return CryptoResolveDllImport(entryPointName);
 +        return nullptr;
 +    }
 +
@@ -629,8 +838,19 @@ index 000000000..7c8373200
 +        for (const auto& kv : cfg.env)
 +            setenv(kv.first.c_str(), kv.second.c_str(), 1);
 +
++        PlatformSettings platform;
++        platform.root = frameworks.empty() ? std::string("/data/dotnet") : frameworks[0].substr(0, frameworks[0].rfind('/'));
++        platform.tmpDir = cfg.tmpDir;
++        platform.timeZone = cfg.timeZone;
++        platform.culture = cfg.culture;
++        platform.hostName = cfg.hostName;
++        std::vector<std::string> platformLog;
++        ApplyPlatformDefaults(platform, platformLog);
++        for (const std::string& line : platformLog)
++            printf("ps5host: %s\n", line.c_str());
++
 +        unsigned long regionRangeMb = cfg.gcRegionRangeMb != 0 ? cfg.gcRegionRangeMb : 2 * cfg.heapHardLimitMb;
-+        std::vector<std::pair<std::string, std::string>> props = {
++        PropertyList props = {
 +            {"TRUSTED_PLATFORM_ASSEMBLIES", tpa},
 +            {"APP_PATHS", appDir},
 +            {"APP_CONTEXT_BASE_DIRECTORY", appDir + "/"},
@@ -638,13 +858,24 @@ index 000000000..7c8373200
 +            {"PLATFORM_RESOURCE_ROOTS", appDir},
 +            {"RUNTIME_IDENTIFIER", "freebsd-x64"},
 +            {"PINVOKE_OVERRIDE", Hex((unsigned long long)(uintptr_t)&PInvokeOverride)},
-+            {"System.Globalization.Invariant", "true"},
 +            {"System.GC.HeapHardLimit", Hex((unsigned long long)cfg.heapHardLimitMb * 1024 * 1024)},
 +            // The GC would otherwise reserve 5x the hard limit up front, more than a payload can map.
 +            {"System.GC.RegionRange", Hex((unsigned long long)regionRangeMb * 1024 * 1024)},
 +        };
++        // The app's own settings (csproj -> runtimeconfig.json), then ps5host.conf prop.X entries on top.
++        std::string runtimeConfig = cfg.app.substr(0, cfg.app.rfind('.')) + ".runtimeconfig.json";
++        std::string rcError;
++        if (!ReadRuntimeConfigProperties(runtimeConfig, props, rcError))
++            printf("ps5host: warning: %s\n", rcError.c_str());
++        const char* icuData = getenv("ICU_DATA");
++        if (icuData == nullptr || icuData[0] == '\0')
++        {
++            // No ICU data on the console: the runtime would fail to start in ICU mode.
++            SetProperty(props, "System.Globalization.Invariant", "true");
++            printf("ps5host: no ICU data (<root>/icu): globalization-invariant mode\n");
++        }
 +        for (const auto& kv : cfg.props)
-+            props.push_back(kv);
++            SetProperty(props, kv.first, kv.second);
 +
 +        std::vector<const char*> keys, values;
 +        for (const auto& kv : props)
@@ -703,6 +934,258 @@ index 000000000..7c8373200
 +    // A payload that returns from main lingers; _exit ends it.
 +    _exit(Run(cfg));
 +}
+diff --git a/src/coreclr/hosts/ps5host/runtimeconfig.cpp b/src/coreclr/hosts/ps5host/runtimeconfig.cpp
+new file mode 100644
+index 000000000..1e20f418e
+--- /dev/null
++++ b/src/coreclr/hosts/ps5host/runtimeconfig.cpp
+@@ -0,0 +1,224 @@
++#include "runtimeconfig.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++
++namespace
++{
++    // A small JSON reader, enough for runtimeconfig.json: objects, arrays, strings, numbers, literals.
++    class Reader
++    {
++    public:
++        explicit Reader(const std::string& text) : m_s(text) {}
++
++        void SkipSpace()
++        {
++            while (m_pos < m_s.size())
++            {
++                char c = m_s[m_pos];
++                if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
++                    m_pos++;
++                else if (c == '/' && m_pos + 1 < m_s.size() && m_s[m_pos + 1] == '/')
++                    m_pos = m_s.find('\n', m_pos) == std::string::npos ? m_s.size() : m_s.find('\n', m_pos);
++                else
++                    break;
++            }
++        }
++
++        bool Consume(char c)
++        {
++            SkipSpace();
++            if (m_pos < m_s.size() && m_s[m_pos] == c)
++            {
++                m_pos++;
++                return true;
++            }
++            return false;
++        }
++
++        char Peek()
++        {
++            SkipSpace();
++            return m_pos < m_s.size() ? m_s[m_pos] : '\0';
++        }
++
++        bool String(std::string& out)
++        {
++            if (!Consume('"'))
++                return false;
++            out.clear();
++            while (m_pos < m_s.size())
++            {
++                char c = m_s[m_pos++];
++                if (c == '"')
++                    return true;
++                if (c != '\\')
++                {
++                    out += c;
++                    continue;
++                }
++                if (m_pos >= m_s.size())
++                    return false;
++                char e = m_s[m_pos++];
++                switch (e)
++                {
++                    case 'n': out += '\n'; break;
++                    case 't': out += '\t'; break;
++                    case 'r': out += '\r'; break;
++                    case 'b': out += '\b'; break;
++                    case 'f': out += '\f'; break;
++                    case 'u':
++                    {
++                        if (m_pos + 4 > m_s.size())
++                            return false;
++                        unsigned code = (unsigned)strtoul(m_s.substr(m_pos, 4).c_str(), nullptr, 16);
++                        m_pos += 4;
++                        AppendUtf8(out, code); // surrogate pairs are not combined; not used in property values
++                        break;
++                    }
++                    default: out += e; break;
++                }
++            }
++            return false;
++        }
++
++        // Reads a scalar as text (strings unquoted); returns false for objects/arrays, which it skips.
++        bool Value(std::string& out, bool& isScalar)
++        {
++            char c = Peek();
++            isScalar = true;
++            if (c == '"')
++                return String(out);
++            if (c == '{' || c == '[')
++            {
++                isScalar = false;
++                return Skip();
++            }
++            size_t start = m_pos;
++            while (m_pos < m_s.size() && m_s[m_pos] != ',' && m_s[m_pos] != '}' && m_s[m_pos] != ']' &&
++                   m_s[m_pos] != ' ' && m_s[m_pos] != '\n' && m_s[m_pos] != '\r' && m_s[m_pos] != '\t')
++                m_pos++;
++            out = m_s.substr(start, m_pos - start);
++            return !out.empty();
++        }
++
++        // Skips any value.
++        bool Skip()
++        {
++            char c = Peek();
++            if (c == '"')
++            {
++                std::string ignored;
++                return String(ignored);
++            }
++            if (c == '{' || c == '[')
++            {
++                char close = c == '{' ? '}' : ']';
++                m_pos++;
++                if (Consume(close))
++                    return true;
++                do
++                {
++                    if (c == '{')
++                    {
++                        std::string key;
++                        if (!String(key) || !Consume(':'))
++                            return false;
++                    }
++                    if (!Skip())
++                        return false;
++                } while (Consume(','));
++                return Consume(close);
++            }
++            std::string ignored;
++            bool scalar;
++            return Value(ignored, scalar);
++        }
++
++    private:
++        static void AppendUtf8(std::string& out, unsigned code)
++        {
++            if (code < 0x80)
++                out += (char)code;
++            else if (code < 0x800)
++            {
++                out += (char)(0xC0 | (code >> 6));
++                out += (char)(0x80 | (code & 0x3F));
++            }
++            else
++            {
++                out += (char)(0xE0 | (code >> 12));
++                out += (char)(0x80 | ((code >> 6) & 0x3F));
++                out += (char)(0x80 | (code & 0x3F));
++            }
++        }
++
++        const std::string& m_s;
++        size_t m_pos = 0;
++    };
++
++    // Walks an object, calling `onMember` for each key with the reader positioned at the value.
++    template <typename F>
++    bool ForEachMember(Reader& r, F onMember)
++    {
++        if (!r.Consume('{'))
++            return false;
++        if (r.Consume('}'))
++            return true;
++        do
++        {
++            std::string key;
++            if (!r.String(key) || !r.Consume(':') || !onMember(key))
++                return false;
++        } while (r.Consume(','));
++        return r.Consume('}');
++    }
++}
++
++bool ReadRuntimeConfigProperties(const std::string& path, PropertyList& out, std::string& error)
++{
++    FILE* f = fopen(path.c_str(), "rb");
++    if (f == nullptr)
++        return true;
++    std::string text;
++    char buf[4096];
++    size_t n;
++    while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
++        text.append(buf, n);
++    fclose(f);
++
++    Reader r(text);
++    bool ok = ForEachMember(r, [&](const std::string& key) {
++        if (key != "runtimeOptions")
++            return r.Skip();
++        return ForEachMember(r, [&](const std::string& option) {
++            if (option != "configProperties")
++                return r.Skip();
++            return ForEachMember(r, [&](const std::string& name) {
++                std::string value;
++                bool scalar;
++                if (!r.Value(value, scalar))
++                    return false;
++                if (scalar)
++                    SetProperty(out, name, value);
++                return true;
++            });
++        });
++    });
++    if (!ok)
++        error = "cannot parse " + path;
++    return ok;
++}
++
++void SetProperty(PropertyList& props, const std::string& key, const std::string& value)
++{
++    for (auto& kv : props)
++    {
++        if (kv.first == key)
++        {
++            kv.second = value;
++            return;
++        }
++    }
++    props.emplace_back(key, value);
++}
+diff --git a/src/coreclr/hosts/ps5host/runtimeconfig.h b/src/coreclr/hosts/ps5host/runtimeconfig.h
+new file mode 100644
+index 000000000..0aac81145
+--- /dev/null
++++ b/src/coreclr/hosts/ps5host/runtimeconfig.h
+@@ -0,0 +1,16 @@
++// Reads "runtimeOptions.configProperties" from an app's <name>.runtimeconfig.json, the settings a csproj puts there
++// (InvariantGlobalization, ServerGarbageCollector, System.GC.*, feature switches, ...).
++#pragma once
++
++#include <string>
++#include <utility>
++#include <vector>
++
++using PropertyList = std::vector<std::pair<std::string, std::string>>;
++
++// Appends the flat string/bool/number properties; nested values are skipped. Returns false (with `error`) only if
++// the file exists but cannot be parsed; a missing file is not an error.
++bool ReadRuntimeConfigProperties(const std::string& path, PropertyList& out, std::string& error);
++
++// Sets `key` to `value`, replacing an earlier entry with the same key.
++void SetProperty(PropertyList& props, const std::string& key, const std::string& value);
 diff --git a/src/coreclr/inc/pedecoder.h b/src/coreclr/inc/pedecoder.h
 index 7aac8a84a..96103c098 100644
 --- a/src/coreclr/inc/pedecoder.h
@@ -894,6 +1377,52 @@ index 64fffbef6..fe0b123b5 100644
          g_defaultStackSize = 1536 * 1024;
      }
  #endif // ENSURE_PRIMARY_STACK_SIZE
+diff --git a/src/coreclr/pal/src/loader/module.cpp b/src/coreclr/pal/src/loader/module.cpp
+index 76fdb966a..7462d3965 100644
+--- a/src/coreclr/pal/src/loader/module.cpp
++++ b/src/coreclr/pal/src/loader/module.cpp
+@@ -1509,10 +1509,41 @@ Parameters:
+ Return value:
+     System handle to the loaded library, or nullptr upon failure (error is set via SetLastError()).
+ */
++#if defined(TARGET_PS5)
++// A payload cannot dlopen the system libraries by name, but dlopen(NULL) searches the modules already loaded into the
++// process (libkernel, libSceLibcInternal, ...). DllImport("libc") and friends resolve through that handle.
++static bool IsPs5SystemLibrary(LPCSTR libraryNameOrPath)
++{
++    LPCSTR name = strrchr(libraryNameOrPath, '/');
++    name = name != nullptr ? name + 1 : libraryNameOrPath;
++    static const char* const prefixes[] = {"libc.", "libm.", "libpthread.", "libthr.", "libdl.", "librt.", "libkernel",
++                                           "libSceLibcInternal"};
++    static const char* const exact[] = {"libc", "libm", "libpthread", "libthr", "libdl", "librt"};
++    for (const char* e : exact)
++    {
++        if (strcmp(name, e) == 0)
++            return true;
++    }
++    for (const char* p : prefixes)
++    {
++        if (strncmp(name, p, strlen(p)) == 0)
++            return true;
++    }
++    return false;
++}
++#endif // TARGET_PS5
++
+ static NATIVE_LIBRARY_HANDLE LOADLoadLibraryDirect(LPCSTR libraryNameOrPath)
+ {
+     NATIVE_LIBRARY_HANDLE dl_handle;
+ 
++#if defined(TARGET_PS5)
++    if (libraryNameOrPath != nullptr && IsPs5SystemLibrary(libraryNameOrPath))
++    {
++        libraryNameOrPath = nullptr;
++    }
++#endif
++
+     // Getting nullptr as name indicates redirection to current library
+     if (libraryNameOrPath == nullptr)
+     {
 diff --git a/src/coreclr/pal/src/map/map.cpp b/src/coreclr/pal/src/map/map.cpp
 index 8900ccd10..6d0280eb2 100644
 --- a/src/coreclr/pal/src/map/map.cpp
@@ -1066,8 +1595,143 @@ index de54c2c0e..9197baf0e 100644
  }
  #endif // !DACCESS_COMPILE
  
+diff --git a/src/libraries/Common/src/Interop/FreeBSD/Interop.Process.GetProcInfo.cs b/src/libraries/Common/src/Interop/FreeBSD/Interop.Process.GetProcInfo.cs
+index aef853906..3fa7d9495 100644
+--- a/src/libraries/Common/src/Interop/FreeBSD/Interop.Process.GetProcInfo.cs
++++ b/src/libraries/Common/src/Interop/FreeBSD/Interop.Process.GetProcInfo.cs
+@@ -186,19 +186,50 @@ public unsafe struct @kinfo_proc
+         /// <param name="count">The number of kinfo_proc entries returned.</param>
+         public static unsafe kinfo_proc* GetProcInfo(int pid, bool threads, out int count)
+         {
+-            ReadOnlySpan<int> sysctlName = pid == 0 ?
+-                [CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0] : // get all processes
+-                [CTL_KERN, KERN_PROC, KERN_PROC_PID | (threads ? KERN_PROC_INC_THREAD : 0), pid]; // get specific process, possibly with threads
+-
+             byte* pBuffer = null;
+             int bytesLength = 0;
+-            Interop.Sys.Sysctl(sysctlName, ref pBuffer, ref bytesLength);
+-
+-            kinfo_proc* kinfo = (kinfo_proc*)pBuffer;
+ 
+-            Debug.Assert(kinfo->ki_structsize == sizeof(kinfo_proc));
++            if (pid != 0 && threads)
++            {
++                try
++                {
++                    // get specific process with its threads
++                    Interop.Sys.Sysctl([CTL_KERN, KERN_PROC, KERN_PROC_PID | KERN_PROC_INC_THREAD, pid], ref pBuffer, ref bytesLength);
++                }
++                catch (InvalidOperationException)
++                {
++                    // Some kernels (e.g. the PS5's) reject KERN_PROC_INC_THREAD; fall back to the process entry alone.
++                    pBuffer = null;
++                    bytesLength = 0;
++                }
++            }
++
++            if (pBuffer == null)
++            {
++                ReadOnlySpan<int> sysctlName = pid == 0 ?
++                    [CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0] : // get all processes
++                    [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]; // get specific process
++                Interop.Sys.Sysctl(sysctlName, ref pBuffer, ref bytesLength);
++            }
+ 
+-            count = (int)bytesLength / sizeof(kinfo_proc);
++            kinfo_proc* kinfo = (kinfo_proc*)pBuffer;
++            int stride = kinfo->ki_structsize;
++
++            if (stride > sizeof(kinfo_proc))
++            {
++                // The kernel's kinfo_proc is larger than this definition, with the extra fields at the end
++                // (PS5: 1096 bytes vs 1088). Repack the entries to this definition's size so callers can index them.
++                count = bytesLength / stride;
++                for (int i = 1; i < count; i++)
++                {
++                    Buffer.MemoryCopy(pBuffer + (long)i * stride, pBuffer + (long)i * sizeof(kinfo_proc), sizeof(kinfo_proc), sizeof(kinfo_proc));
++                }
++            }
++            else
++            {
++                Debug.Assert(stride == sizeof(kinfo_proc));
++                count = bytesLength / sizeof(kinfo_proc);
++            }
+ 
+             // Buffer ownership transferred to the caller
+             return kinfo;
+diff --git a/src/libraries/Common/src/Interop/FreeBSD/Interop.Process.cs b/src/libraries/Common/src/Interop/FreeBSD/Interop.Process.cs
+index 345bf0f71..343b5043d 100644
+--- a/src/libraries/Common/src/Interop/FreeBSD/Interop.Process.cs
++++ b/src/libraries/Common/src/Interop/FreeBSD/Interop.Process.cs
+@@ -120,7 +120,7 @@ public static unsafe ProcessInfo GetProcessInfoById(int pid)
+                 info.ProcessName = Marshal.PtrToStringUTF8((IntPtr)kinfo->ki_comm)!;
+                 info.BasePriority = kinfo->ki_nice;
+                 info.VirtualBytes = (long)kinfo->ki_size;
+-                info.WorkingSet = kinfo->ki_rssize;
++                info.WorkingSet = (long)kinfo->ki_rssize * Environment.SystemPageSize; // ki_rssize is in pages
+                 info.SessionId = kinfo->ki_sid;
+ 
+                 for (int i = 0; i < process.Length; i++)
+diff --git a/src/libraries/System.IO.Pipes/src/System/IO/Pipes/PipeStream.Unix.cs b/src/libraries/System.IO.Pipes/src/System/IO/Pipes/PipeStream.Unix.cs
+index d6585074f..caa2838b7 100644
+--- a/src/libraries/System.IO.Pipes/src/System/IO/Pipes/PipeStream.Unix.cs
++++ b/src/libraries/System.IO.Pipes/src/System/IO/Pipes/PipeStream.Unix.cs
+@@ -30,7 +30,13 @@ public abstract partial class PipeStream : Stream
+         private static readonly char[] s_invalidPathNameChars = Path.GetInvalidPathChars();
+ 
+         /// <summary>Prefix to prepend to all pipe names.</summary>
+-        private static readonly string s_pipePrefix = Path.Combine(Path.GetTempPath(), "CoreFxPipe_");
++        /// <remarks>
++        /// DOTNET_NAMED_PIPE_DIR moves the sockets out of the temp directory, for systems whose temp file system cannot
++        /// hold Unix domain sockets (the PS5's /data; its host points this at /system_tmp).
++        /// </remarks>
++        private static readonly string s_pipePrefix = Path.Combine(
++            Environment.GetEnvironmentVariable("DOTNET_NAMED_PIPE_DIR") is { Length: > 0 } pipeDir ? pipeDir : Path.GetTempPath(),
++            "CoreFxPipe_");
+ 
+         public override int Read(byte[] buffer, int offset, int count)
+         {
+diff --git a/src/libraries/System.Net.NetworkInformation/src/System/Net/NetworkInformation/UnixIPInterfaceProperties.cs b/src/libraries/System.Net.NetworkInformation/src/System/Net/NetworkInformation/UnixIPInterfaceProperties.cs
+index 082694e17..f936d6f3c 100644
+--- a/src/libraries/System.Net.NetworkInformation/src/System/Net/NetworkInformation/UnixIPInterfaceProperties.cs
++++ b/src/libraries/System.Net.NetworkInformation/src/System/Net/NetworkInformation/UnixIPInterfaceProperties.cs
+@@ -90,7 +90,7 @@ private static MulticastIPAddressInformationCollection GetMulticastAddresses(Uni
+             {
+                 return StringParsingHelpers.ParseDnsSuffixFromResolvConfFile(File.ReadAllText(NetworkFiles.EtcResolvConfFile));
+             }
+-            catch (FileNotFoundException)
++            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) // no /etc at all (e.g. PS5)
+             {
+                 return null;
+             }
+@@ -103,7 +103,7 @@ private static InternalIPAddressCollection GetDnsAddresses()
+                 List<IPAddress> internalAddresses = StringParsingHelpers.ParseDnsAddressesFromResolvConfFile(File.ReadAllText(NetworkFiles.EtcResolvConfFile));
+                 return new InternalIPAddressCollection(internalAddresses);
+             }
+-            catch (FileNotFoundException)
++            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) // no /etc at all (e.g. PS5)
+             {
+                 return new InternalIPAddressCollection();
+             }
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Environment.FreeBSD.cs b/src/libraries/System.Private.CoreLib/src/System/Environment.FreeBSD.cs
+index aa568ef78..ba6328974 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Environment.FreeBSD.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Environment.FreeBSD.cs
+@@ -11,10 +11,10 @@ public static unsafe long WorkingSet
+         {
+             get
+             {
+-                Interop.Process.kinfo_proc* processInfo = Interop.Process.GetProcInfo(ProcessId, true, out _);
++                Interop.Process.kinfo_proc* processInfo = Interop.Process.GetProcInfo(ProcessId, false, out _);
+                 try
+                 {
+-                    return processInfo->ki_rssize;
++                    return (long)processInfo->ki_rssize * SystemPageSize; // ki_rssize is in pages
+                 }
+                 finally
+                 {
 diff --git a/src/native/libs/CMakeLists.txt b/src/native/libs/CMakeLists.txt
-index cf8b2b47f..2818d5ab3 100644
+index cf8b2b47f..47132ab7f 100644
 --- a/src/native/libs/CMakeLists.txt
 +++ b/src/native/libs/CMakeLists.txt
 @@ -115,7 +115,7 @@ add_subdirectory(System.IO.Compression.Native)
@@ -1079,17 +1743,28 @@ index cf8b2b47f..2818d5ab3 100644
          add_subdirectory(System.IO.Ports.Native)
      endif ()
  
-@@ -160,6 +160,8 @@ if (CLR_CMAKE_TARGET_UNIX OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
+@@ -160,6 +160,19 @@ if (CLR_CMAKE_TARGET_UNIX OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
          add_subdirectory(System.Security.Cryptography.Native.Android)
      elseif (FORCE_ANDROID_OPENSSL)
          add_subdirectory(System.Security.Cryptography.Native)
 +    elseif (CLR_CMAKE_TARGET_PS5)
-+        # PS5: no GSSAPI and no OpenSSL in the payload SDK. HTTP only for now.
++        # PS5: no GSSAPI (Negotiate/Kerberos). OpenSSL is a static build made by port/thirdparty/openssl/build.sh.
++        set(PS5_OPENSSL_ROOT "$ENV{PS5_OPENSSL_ROOT}")
++        if (NOT PS5_OPENSSL_ROOT)
++            set(PS5_OPENSSL_ROOT /work/thirdparty/openssl/install)
++        endif ()
++        set(OPENSSL_INCLUDE_DIR ${PS5_OPENSSL_ROOT}/include CACHE PATH "OpenSSL headers" FORCE)
++        set(OPENSSL_CRYPTO_LIBRARY ${PS5_OPENSSL_ROOT}/lib/libcrypto.a CACHE FILEPATH "libcrypto" FORCE)
++        set(OPENSSL_SSL_LIBRARY ${PS5_OPENSSL_ROOT}/lib/libssl.a CACHE FILEPATH "libssl" FORCE)
++        set(OPENSSL_USE_STATIC_LIBS TRUE)
++        # Portable builds load libssl with dlopen at run time (opensslshim.c); a payload links it statically instead.
++        set(FEATURE_DISTRO_AGNOSTIC_SSL 0)
++        add_subdirectory(System.Security.Cryptography.Native)
      else ()
          add_subdirectory(System.Net.Security.Native)
          add_subdirectory(System.Security.Cryptography.Native)
 diff --git a/src/native/libs/System.Globalization.Native/CMakeLists.txt b/src/native/libs/System.Globalization.Native/CMakeLists.txt
-index 428ed9bf1..855c395a1 100644
+index 428ed9bf1..5ec7a31cc 100644
 --- a/src/native/libs/System.Globalization.Native/CMakeLists.txt
 +++ b/src/native/libs/System.Globalization.Native/CMakeLists.txt
 @@ -23,7 +23,7 @@ if(CLR_CMAKE_TARGET_UNIX OR CLR_CMAKE_TARGET_WASI)
@@ -1101,22 +1776,718 @@ index 428ed9bf1..855c395a1 100644
          if (CLR_CMAKE_TARGET_OSX)
              execute_process(COMMAND  brew --prefix OUTPUT_VARIABLE brew_prefix OUTPUT_STRIP_TRAILING_WHITESPACE)
              set(ICU_HOMEBREW_INC_PATH "${brew_prefix}/opt/icu4c/include")
-@@ -53,6 +53,10 @@ if(CLR_CMAKE_TARGET_UNIX OR CLR_CMAKE_TARGET_WASI)
+@@ -53,6 +53,16 @@ if(CLR_CMAKE_TARGET_UNIX OR CLR_CMAKE_TARGET_WASI)
          endif()
  
          include_directories(${UCURR_H})
 +    elseif (CLR_CMAKE_TARGET_PS5)
-+        # PS5: ICU headers only (copied from the build host); ICU itself is loaded at run time if present.
-+        # Apps are expected to run with InvariantGlobalization.
-+        include_directories(SYSTEM $ENV{PS5_ICU_INCLUDE})
++        # PS5: ICU is a static build made by port/thirdparty/icu/build.sh (libraries in the payload, data archive
++        # uploaded to the console; see pal_icushim_static.c).
++        set(PS5_ICU_ROOT "$ENV{PS5_ICU_ROOT}")
++        if (NOT PS5_ICU_ROOT)
++            set(PS5_ICU_ROOT /work/thirdparty/icu/install)
++        endif()
++        include_directories(SYSTEM ${PS5_ICU_ROOT}/include)
++        set(PS5_ICU_LIBRARIES ${PS5_ICU_ROOT}/lib/libicui18n.a ${PS5_ICU_ROOT}/lib/libicuuc.a ${PS5_ICU_ROOT}/lib/libicudata.a
++            CACHE INTERNAL "Static ICU libraries for the PS5 host")
      endif()
  endif()
  
+@@ -108,7 +118,7 @@ if (LOCAL_BUILD)
+     # For minipal files
+     include_directories(../../)
+     include_directories(${CMAKE_CURRENT_BINARY_DIR})
+-elseif (CLR_CMAKE_TARGET_MACCATALYST OR CLR_CMAKE_TARGET_IOS OR CLR_CMAKE_TARGET_TVOS OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
++elseif (CLR_CMAKE_TARGET_MACCATALYST OR CLR_CMAKE_TARGET_IOS OR CLR_CMAKE_TARGET_TVOS OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI OR CLR_CMAKE_TARGET_PS5)
+     add_definitions(-DSTATIC_ICU)
+     set(NATIVEGLOBALIZATION_SOURCES ${NATIVEGLOBALIZATION_SOURCES} pal_icushim_static.c)
+ else()
+diff --git a/src/native/libs/System.Globalization.Native/pal_icushim_static.c b/src/native/libs/System.Globalization.Native/pal_icushim_static.c
+index ba6d76d82..4f53cd859 100644
+--- a/src/native/libs/System.Globalization.Native/pal_icushim_static.c
++++ b/src/native/libs/System.Globalization.Native/pal_icushim_static.c
+@@ -205,7 +205,20 @@ GlobalizationNative_LoadICUData(const char* path)
+ 
+ int32_t GlobalizationNative_LoadICU(void)
+ {
+-#if !defined(LOCAL_BUILD)
++#if defined(TARGET_PS5)
++    // ICU is linked in; its data archive (icudt*.dat) lives in the folder named by ICU_DATA (set by the host).
++    // ICU maps the archive from there on first use, so it is not read into the heap.
++    if (!isDataSet)
++    {
++        const char* dataDir = getenv("ICU_DATA");
++        if (dataDir == NULL || dataDir[0] == '\0')
++        {
++            return 0;
++        }
++        u_setDataDirectory(dataDir);
++        isDataSet = 1;
++    }
++#elif !defined(LOCAL_BUILD)
+ // Static NativeAOT compilation does not have
+ // GlobalizationNative_LoadICUData() as entrypoint
+     if (!isDataSet)
+diff --git a/src/native/libs/System.Native/CMakeLists.txt b/src/native/libs/System.Native/CMakeLists.txt
+index 1407d50e0..2a04e08ba 100644
+--- a/src/native/libs/System.Native/CMakeLists.txt
++++ b/src/native/libs/System.Native/CMakeLists.txt
+@@ -21,6 +21,10 @@ set(NATIVE_SOURCES
+     pal_sysctl.c
+ )
+ 
++if (CLR_CMAKE_TARGET_PS5)
++    list (APPEND NATIVE_SOURCES pal_inotify_ps5.c)
++endif ()
++
+ if (NOT CLR_CMAKE_TARGET_WASI)
+     list (APPEND NATIVE_SOURCES
+         pal_dynamicload.c
+diff --git a/src/native/libs/System.Native/pal_inotify_ps5.c b/src/native/libs/System.Native/pal_inotify_ps5.c
+new file mode 100644
+index 000000000..188a1f6d8
+--- /dev/null
++++ b/src/native/libs/System.Native/pal_inotify_ps5.c
+@@ -0,0 +1,569 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++// inotify emulation for the PS5 (see pal_inotify_ps5.h).
++//
++// Each instance owns a pipe and a thread. The thread rescans every watched directory every POLL_INTERVAL_MS and turns
++// differences into events:
++//   new name -> IN_CREATE, vanished name -> IN_DELETE, vanished + new name with the same inode -> IN_MOVED_FROM/TO
++//   (same cookie), changed size or mtime -> IN_MODIFY, changed ctime only -> IN_ATTRIB, changed atime -> IN_ACCESS,
++//   watched directory gone or replaced -> IN_DELETE_SELF + IN_IGNORED (watch removed).
++// Not reported: IN_OPEN/IN_CLOSE_*, moves across directories (seen as delete + create), several changes to one file
++// within one interval (one event). That is what FileSystemWatcher needs.
++//
++// Linux never splits an event across reads; a pipe could, if a reader's buffer ends mid-record. So the thread keeps
++// at most PIPE_HIGH_WATER bytes unread in the pipe (less than FileSystemWatcher's smallest buffer, 4096), queues the
++// rest, and reports IN_Q_OVERFLOW if the queue grows past QUEUE_LIMIT. inotify_rm_watch of the last watch queues
++// IN_IGNORED and then closes the pipe's write end, so the reader sees end of file, as FileSystemWatcher expects.
++
++#include "pal_config.h"
++#include "pal_inotify_ps5.h"
++
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++#define POLL_INTERVAL_MS 250
++#define PIPE_HIGH_WATER 2048
++#define QUEUE_LIMIT (256 * 1024)
++#define THREAD_STACK_SIZE (256 * 1024)
++#define MAX_NAME 255
++
++typedef struct
++{
++    char* name;
++    ino_t ino;
++    bool isDir;
++    off_t size;
++    struct timespec mtime;
++    struct timespec ctime;
++    struct timespec atime;
++} Entry;
++
++typedef struct Watch
++{
++    struct Watch* next;
++    int wd;
++    uint32_t mask;
++    char* path;
++    dev_t dev;
++    ino_t ino;
++    Entry* entries; // sorted by name
++    size_t count;
++} Watch;
++
++typedef struct Instance
++{
++    struct Instance* next;
++    int readFd;
++    int writeFd;
++    pthread_mutex_t lock;
++    pthread_t thread;
++    Watch* watches;
++    int nextWd;
++    int watchCount;
++    bool hadWatch;
++    bool closing; // last watch removed: flush the queue, then close writeFd and end
++    uint8_t* queue;
++    size_t queueLen;
++    size_t queueCap;
++    bool overflowed;
++    uint32_t nextCookie;
++} Instance;
++
++// Guards the instance list and instance lifetime: the API functions hold it while they use an instance, and a worker
++// holds it while it unlinks and frees its instance. Lock order: s_instancesLock, then Instance.lock.
++static pthread_mutex_t s_instancesLock = PTHREAD_MUTEX_INITIALIZER;
++static Instance* s_instances; // newest first, so a reused descriptor number finds its new instance
++
++static Instance* FindInstanceLocked(int fd)
++{
++    Instance* it = s_instances;
++    while (it != NULL && it->readFd != fd)
++        it = it->next;
++    return it;
++}
++
++static void UnlinkInstanceLocked(Instance* inst)
++{
++    for (Instance** p = &s_instances; *p != NULL; p = &(*p)->next)
++    {
++        if (*p == inst)
++        {
++            *p = inst->next;
++            break;
++        }
++    }
++}
++
++// ---- event queue (instance lock held) ----
++
++static void Append(Instance* inst, int32_t wd, uint32_t mask, uint32_t cookie, const char* name)
++{
++    size_t nameLen = name != NULL ? strlen(name) : 0;
++    // inotify pads names with NULs to a multiple of the record alignment.
++    uint32_t padded = nameLen == 0 ? 0 : (uint32_t)((nameLen + 1 + 3) & ~(size_t)3);
++    size_t size = sizeof(struct inotify_event) + padded;
++    if (inst->queueLen + size > inst->queueCap)
++    {
++        size_t cap = inst->queueCap == 0 ? 4096 : inst->queueCap * 2;
++        while (cap < inst->queueLen + size)
++            cap *= 2;
++        uint8_t* q = (uint8_t*)realloc(inst->queue, cap);
++        if (q == NULL)
++            return;
++        inst->queue = q;
++        inst->queueCap = cap;
++    }
++    struct inotify_event ev = {wd, mask, cookie, padded};
++    memcpy(inst->queue + inst->queueLen, &ev, sizeof(ev));
++    if (padded > 0)
++    {
++        memset(inst->queue + inst->queueLen + sizeof(ev), 0, padded);
++        memcpy(inst->queue + inst->queueLen + sizeof(ev), name, nameLen);
++    }
++    inst->queueLen += size;
++}
++
++static void QueueRaw(Instance* inst, int32_t wd, uint32_t mask, uint32_t cookie, const char* name)
++{
++    if (inst->queueLen + sizeof(struct inotify_event) + MAX_NAME + 1 > QUEUE_LIMIT)
++    {
++        // The reader is not keeping up: report one overflow and drop events until the queue drains.
++        if (!inst->overflowed)
++        {
++            inst->overflowed = true;
++            Append(inst, -1, IN_Q_OVERFLOW, 0, NULL);
++        }
++        return;
++    }
++    Append(inst, wd, mask, cookie, name);
++}
++
++static void QueueEvent(Instance* inst, const Watch* w, uint32_t event, bool isDir, uint32_t cookie, const char* name)
++{
++    if ((w->mask & event) == 0 && event != IN_IGNORED)
++        return;
++    QueueRaw(inst, w->wd, event | (isDir ? IN_ISDIR : 0), cookie, name);
++}
++
++// Writes whole records while the pipe holds less than PIPE_HIGH_WATER unread bytes. Returns false if the reader is gone.
++static bool Flush(Instance* inst)
++{
++    size_t pos = 0;
++    while (pos < inst->queueLen)
++    {
++        int unread = 0;
++        if (ioctl(inst->readFd, FIONREAD, &unread) != 0)
++            unread = 0;
++        const struct inotify_event* ev = (const struct inotify_event*)(inst->queue + pos);
++        size_t size = sizeof(*ev) + ev->len;
++        if (unread > 0 && (size_t)unread + size > PIPE_HIGH_WATER)
++            break;
++        ssize_t n = write(inst->writeFd, inst->queue + pos, size);
++        if (n < 0 && errno == EAGAIN)
++            break;
++        if (n != (ssize_t)size)
++            return false; // EPIPE: the descriptor was closed
++        pos += size;
++    }
++    if (pos > 0)
++    {
++        memmove(inst->queue, inst->queue + pos, inst->queueLen - pos);
++        inst->queueLen -= pos;
++        if (inst->queueLen == 0)
++            inst->overflowed = false;
++    }
++    return true;
++}
++
++// ---- directory snapshots ----
++
++static int CompareEntries(const void* a, const void* b)
++{
++    return strcmp(((const Entry*)a)->name, ((const Entry*)b)->name);
++}
++
++static void FreeEntries(Entry* entries, size_t count)
++{
++    for (size_t i = 0; i < count; i++)
++        free(entries[i].name);
++    free(entries);
++}
++
++// Reads `path` into a sorted array. Returns false if the directory cannot be read.
++static bool Snapshot(const char* path, Entry** outEntries, size_t* outCount)
++{
++    DIR* dir = opendir(path);
++    if (dir == NULL)
++        return false;
++    int dfd = dirfd(dir);
++    size_t count = 0, cap = 16;
++    Entry* entries = (Entry*)malloc(cap * sizeof(Entry));
++    struct dirent* de;
++    while (entries != NULL && (de = readdir(dir)) != NULL)
++    {
++        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
++            continue;
++        struct stat st;
++        if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
++            continue; // removed while scanning
++        if (count == cap)
++        {
++            Entry* grown = (Entry*)realloc(entries, cap * 2 * sizeof(Entry));
++            if (grown == NULL)
++                break;
++            entries = grown;
++            cap *= 2;
++        }
++        Entry* e = &entries[count];
++        e->name = strdup(de->d_name);
++        if (e->name == NULL)
++            break;
++        e->ino = st.st_ino;
++        e->isDir = S_ISDIR(st.st_mode);
++        e->size = st.st_size;
++        e->mtime = st.st_mtim;
++        e->ctime = st.st_ctim;
++        e->atime = st.st_atim;
++        count++;
++    }
++    closedir(dir);
++    if (entries == NULL)
++        return false;
++    qsort(entries, count, sizeof(Entry), CompareEntries);
++    *outEntries = entries;
++    *outCount = count;
++    return true;
++}
++
++static bool SameTime(struct timespec a, struct timespec b)
++{
++    return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
++}
++
++static Entry* FindEntry(Entry* entries, size_t count, const char* name)
++{
++    Entry key = {.name = (char*)name};
++    return (Entry*)bsearch(&key, entries, count, sizeof(Entry), CompareEntries);
++}
++
++// Compares a watch's snapshot with the directory now and queues the differences.
++static void DiffWatch(Instance* inst, Watch* w, Entry* now, size_t nowCount)
++{
++    bool* matched = (bool*)calloc(nowCount > 0 ? nowCount : 1, sizeof(bool));
++    if (matched == NULL)
++        return;
++
++    for (size_t i = 0; i < w->count; i++)
++    {
++        Entry* old = &w->entries[i];
++        Entry* cur = FindEntry(now, nowCount, old->name);
++        if (cur != NULL && cur->ino == old->ino)
++        {
++            matched[cur - now] = true;
++            if (cur->size != old->size || !SameTime(cur->mtime, old->mtime))
++                QueueEvent(inst, w, IN_MODIFY, cur->isDir, 0, cur->name);
++            else if (!SameTime(cur->ctime, old->ctime))
++                QueueEvent(inst, w, IN_ATTRIB, cur->isDir, 0, cur->name);
++            else if (!SameTime(cur->atime, old->atime))
++                QueueEvent(inst, w, IN_ACCESS, cur->isDir, 0, cur->name);
++            continue;
++        }
++
++        // The name is gone (or now names another file). A new name with the same inode is a rename.
++        Entry* target = NULL;
++        for (size_t j = 0; j < nowCount; j++)
++        {
++            if (!matched[j] && now[j].ino == old->ino && FindEntry(w->entries, w->count, now[j].name) == NULL)
++            {
++                target = &now[j];
++                break;
++            }
++        }
++        if (target != NULL)
++        {
++            uint32_t cookie = ++inst->nextCookie;
++            matched[target - now] = true;
++            QueueEvent(inst, w, IN_MOVED_FROM, old->isDir, cookie, old->name);
++            QueueEvent(inst, w, IN_MOVED_TO, target->isDir, cookie, target->name);
++        }
++        else
++        {
++            QueueEvent(inst, w, IN_DELETE, old->isDir, 0, old->name);
++        }
++    }
++
++    for (size_t j = 0; j < nowCount; j++)
++    {
++        if (!matched[j])
++            QueueEvent(inst, w, IN_CREATE, now[j].isDir, 0, now[j].name);
++    }
++    free(matched);
++}
++
++static void FreeWatch(Watch* w)
++{
++    FreeEntries(w->entries, w->count);
++    free(w->path);
++    free(w);
++}
++
++// Removes `w` from the instance and queues IN_IGNORED for it (instance lock held).
++static void DropWatch(Instance* inst, Watch* w)
++{
++    for (Watch** p = &inst->watches; *p != NULL; p = &(*p)->next)
++    {
++        if (*p == w)
++        {
++            *p = w->next;
++            break;
++        }
++    }
++    QueueRaw(inst, w->wd, IN_IGNORED, 0, NULL);
++    FreeWatch(w);
++    inst->watchCount--;
++    if (inst->watchCount == 0 && inst->hadWatch)
++        inst->closing = true;
++}
++
++static void ScanAll(Instance* inst)
++{
++    Watch* w = inst->watches;
++    while (w != NULL)
++    {
++        Watch* next = w->next;
++        struct stat st;
++        Entry* now = NULL;
++        size_t nowCount = 0;
++        if (stat(w->path, &st) != 0 || st.st_ino != w->ino || st.st_dev != w->dev || !Snapshot(w->path, &now, &nowCount))
++        {
++            QueueRaw(inst, w->wd, IN_DELETE_SELF, 0, NULL);
++            DropWatch(inst, w);
++        }
++        else
++        {
++            DiffWatch(inst, w, now, nowCount);
++            FreeEntries(w->entries, w->count);
++            w->entries = now;
++            w->count = nowCount;
++        }
++        w = next;
++    }
++}
++
++static void* WorkerMain(void* arg)
++{
++    Instance* inst = (Instance*)arg;
++    for (;;)
++    {
++        pthread_mutex_lock(&inst->lock);
++        if (!inst->closing)
++            ScanAll(inst);
++        bool readerAlive = Flush(inst);
++        bool done = !readerAlive || (inst->closing && inst->queueLen == 0);
++        pthread_mutex_unlock(&inst->lock);
++        if (done)
++            break;
++        poll(NULL, 0, POLL_INTERVAL_MS);
++    }
++
++    pthread_mutex_lock(&s_instancesLock);
++    UnlinkInstanceLocked(inst);
++    close(inst->writeFd);
++    pthread_mutex_lock(&inst->lock);
++    while (inst->watches != NULL)
++    {
++        Watch* w = inst->watches;
++        inst->watches = w->next;
++        FreeWatch(w);
++    }
++    pthread_mutex_unlock(&inst->lock);
++    pthread_mutex_unlock(&s_instancesLock);
++    pthread_mutex_destroy(&inst->lock);
++    free(inst->queue);
++    free(inst);
++    return NULL;
++}
++
++// ---- API ----
++
++int inotify_init1(int flags)
++{
++    int fds[2];
++    if (pipe(fds) != 0)
++        return -1;
++    fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL) | O_NONBLOCK);
++    if (flags & IN_CLOEXEC)
++    {
++        fcntl(fds[0], F_SETFD, FD_CLOEXEC);
++        fcntl(fds[1], F_SETFD, FD_CLOEXEC);
++    }
++    if (flags & IN_NONBLOCK)
++        fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
++
++    Instance* inst = (Instance*)calloc(1, sizeof(Instance));
++    if (inst == NULL)
++    {
++        close(fds[0]);
++        close(fds[1]);
++        errno = ENOMEM;
++        return -1;
++    }
++    inst->readFd = fds[0];
++    inst->writeFd = fds[1];
++    inst->nextWd = 1;
++    pthread_mutex_init(&inst->lock, NULL);
++
++    pthread_mutex_lock(&s_instancesLock);
++    inst->next = s_instances;
++    s_instances = inst;
++
++    pthread_attr_t attr;
++    pthread_attr_init(&attr);
++    pthread_attr_setstacksize(&attr, THREAD_STACK_SIZE);
++    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++    int err = pthread_create(&inst->thread, &attr, WorkerMain, inst);
++    pthread_attr_destroy(&attr);
++    if (err != 0)
++        UnlinkInstanceLocked(inst);
++    pthread_mutex_unlock(&s_instancesLock);
++    if (err != 0)
++    {
++        pthread_mutex_destroy(&inst->lock);
++        free(inst);
++        close(fds[0]);
++        close(fds[1]);
++        errno = err;
++        return -1;
++    }
++    return fds[0];
++}
++
++static int AddWatchLocked(Instance* inst, const char* pathname, uint32_t mask);
++static int RemoveWatchLocked(Instance* inst, int wd);
++
++int inotify_add_watch(int fd, const char* pathname, uint32_t mask)
++{
++    pthread_mutex_lock(&s_instancesLock);
++    Instance* inst = FindInstanceLocked(fd);
++    int result;
++    if (inst == NULL)
++    {
++        errno = EBADF;
++        result = -1;
++    }
++    else
++    {
++        result = AddWatchLocked(inst, pathname, mask);
++    }
++    int err = errno;
++    pthread_mutex_unlock(&s_instancesLock);
++    errno = err;
++    return result;
++}
++
++int inotify_rm_watch(int fd, int wd)
++{
++    pthread_mutex_lock(&s_instancesLock);
++    Instance* inst = FindInstanceLocked(fd);
++    int result;
++    if (inst == NULL)
++    {
++        errno = EBADF;
++        result = -1;
++    }
++    else
++    {
++        result = RemoveWatchLocked(inst, wd);
++    }
++    int err = errno;
++    pthread_mutex_unlock(&s_instancesLock);
++    errno = err;
++    return result;
++}
++
++static int AddWatchLocked(Instance* inst, const char* pathname, uint32_t mask)
++{
++    struct stat st;
++    int rc = (mask & IN_DONT_FOLLOW) ? lstat(pathname, &st) : stat(pathname, &st);
++    if (rc != 0)
++        return -1;
++    if ((mask & IN_ONLYDIR) && !S_ISDIR(st.st_mode))
++    {
++        errno = ENOTDIR;
++        return -1;
++    }
++    if (!S_ISDIR(st.st_mode))
++    {
++        errno = ENOTSUP; // only directories are polled; FileSystemWatcher watches directories only
++        return -1;
++    }
++
++    pthread_mutex_lock(&inst->lock);
++    if (inst->closing)
++    {
++        pthread_mutex_unlock(&inst->lock);
++        errno = EBADF;
++        return -1;
++    }
++    for (Watch* w = inst->watches; w != NULL; w = w->next)
++    {
++        if (w->ino == st.st_ino && w->dev == st.st_dev)
++        {
++            w->mask = (mask & IN_MASK_ADD) ? (w->mask | mask) : mask;
++            int wd = w->wd;
++            pthread_mutex_unlock(&inst->lock);
++            return wd;
++        }
++    }
++
++    Watch* w = (Watch*)calloc(1, sizeof(Watch));
++    if (w == NULL || (w->path = strdup(pathname)) == NULL || !Snapshot(pathname, &w->entries, &w->count))
++    {
++        int err = errno != 0 ? errno : ENOMEM;
++        if (w != NULL)
++            free(w->path);
++        free(w);
++        pthread_mutex_unlock(&inst->lock);
++        errno = err;
++        return -1;
++    }
++    w->wd = inst->nextWd++;
++    w->mask = mask;
++    w->dev = st.st_dev;
++    w->ino = st.st_ino;
++    w->next = inst->watches;
++    inst->watches = w;
++    inst->watchCount++;
++    inst->hadWatch = true;
++    int wd = w->wd;
++    pthread_mutex_unlock(&inst->lock);
++    return wd;
++}
++
++static int RemoveWatchLocked(Instance* inst, int wd)
++{
++    pthread_mutex_lock(&inst->lock);
++    Watch* w = inst->watches;
++    while (w != NULL && w->wd != wd)
++        w = w->next;
++    if (w == NULL)
++    {
++        pthread_mutex_unlock(&inst->lock);
++        errno = EINVAL;
++        return -1;
++    }
++    DropWatch(inst, w);
++    pthread_mutex_unlock(&inst->lock);
++    return 0;
++}
+diff --git a/src/native/libs/System.Native/pal_inotify_ps5.h b/src/native/libs/System.Native/pal_inotify_ps5.h
+new file mode 100644
+index 000000000..5376d6d86
+--- /dev/null
++++ b/src/native/libs/System.Native/pal_inotify_ps5.h
+@@ -0,0 +1,48 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++// inotify for the PS5, whose kernel has none (FileSystemWatcher on FreeBSD-based targets reads inotify events).
++// The descriptor is the read end of a pipe; a thread per instance polls the watched directories and writes
++// Linux-layout `struct inotify_event` records to it. See pal_inotify_ps5.c for what is and is not reported.
++
++#pragma once
++
++#include <stdint.h>
++
++#define IN_ACCESS        0x00000001
++#define IN_MODIFY        0x00000002
++#define IN_ATTRIB        0x00000004
++#define IN_CLOSE_WRITE   0x00000008
++#define IN_CLOSE_NOWRITE 0x00000010
++#define IN_OPEN          0x00000020
++#define IN_MOVED_FROM    0x00000040
++#define IN_MOVED_TO      0x00000080
++#define IN_CREATE        0x00000100
++#define IN_DELETE        0x00000200
++#define IN_DELETE_SELF   0x00000400
++#define IN_MOVE_SELF     0x00000800
++#define IN_UNMOUNT       0x00002000
++#define IN_Q_OVERFLOW    0x00004000
++#define IN_IGNORED       0x00008000
++#define IN_ONLYDIR       0x01000000
++#define IN_DONT_FOLLOW   0x02000000
++#define IN_EXCL_UNLINK   0x04000000
++#define IN_MASK_ADD      0x20000000
++#define IN_ISDIR         0x40000000
++#define IN_ONESHOT       0x80000000
++
++#define IN_CLOEXEC  0x00100000 // O_CLOEXEC
++#define IN_NONBLOCK 0x00000004 // O_NONBLOCK
++
++struct inotify_event
++{
++    int32_t wd;
++    uint32_t mask;
++    uint32_t cookie;
++    uint32_t len;
++    char name[];
++};
++
++int inotify_init1(int flags);
++int inotify_add_watch(int fd, const char* pathname, uint32_t mask);
++int inotify_rm_watch(int fd, int wd);
 diff --git a/src/native/libs/System.Native/pal_io.c b/src/native/libs/System.Native/pal_io.c
-index 75539069a..dff3592ac 100644
+index 75539069a..394b0c90d 100644
 --- a/src/native/libs/System.Native/pal_io.c
 +++ b/src/native/libs/System.Native/pal_io.c
-@@ -351,7 +351,7 @@ int32_t SystemNative_Close(intptr_t fd)
+@@ -40,7 +40,9 @@
+ #elif HAVE_SENDFILE_4
+ #include <sys/sendfile.h>
+ #endif
+-#if HAVE_INOTIFY
++#if HAVE_INOTIFY && defined(TARGET_PS5)
++#include "pal_inotify_ps5.h" // no inotify in the PS5 kernel: polling emulation
++#elif HAVE_INOTIFY
+ #include <sys/inotify.h>
+ #endif
+ #if HAVE_STATFS_VFS // Linux
+@@ -351,7 +353,7 @@ int32_t SystemNative_Close(intptr_t fd)
  intptr_t SystemNative_Dup(intptr_t oldfd)
  {
      int result;
@@ -1125,7 +2496,23 @@ index 75539069a..dff3592ac 100644
      while ((result = fcntl(ToFileDescriptor(oldfd), F_DUPFD_CLOEXEC, 0)) < 0 && errno == EINTR);
  #elif HAVE_F_DUPFD
      while ((result = fcntl(ToFileDescriptor(oldfd), F_DUPFD, 0)) < 0 && errno == EINTR);
-@@ -1696,7 +1696,9 @@ static uint32_t MapFileSystemNameToEnum(const char* fileSystemName)
+@@ -1072,7 +1074,14 @@ int32_t SystemNative_MSync(void* address, uint64_t length, int32_t flags)
+         return -1;
+     }
+ 
+-#if !defined(TARGET_WASI)
++#if defined(TARGET_PS5)
++    // The PS5 kernel answers EBUSY to MS_INVALIDATE (MemoryMappedView.Flush passes MS_SYNC | MS_INVALIDATE). With a
++    // unified buffer cache there are no stale cached copies to invalidate, so retry without it.
++    int result = msync(address, (size_t)length, flags);
++    if (result != 0 && errno == EBUSY && (flags & MS_INVALIDATE) != 0)
++        result = msync(address, (size_t)length, flags & ~MS_INVALIDATE);
++    return result;
++#elif !defined(TARGET_WASI)
+     return msync(address, (size_t)length, flags);
+ #else
+     return -1;
+@@ -1696,7 +1705,9 @@ static uint32_t MapFileSystemNameToEnum(const char* fileSystemName)
      else if (strcmp(fileSystemName, "udev") == 0) result = 0x01021994;
      else if (strcmp(fileSystemName, "zfs") == 0) result = 0x2FC12FC1;
  
@@ -1135,11 +2522,56 @@ index 75539069a..dff3592ac 100644
      return result;
  }
  #endif
+diff --git a/src/native/libs/System.Native/pal_networking.c b/src/native/libs/System.Native/pal_networking.c
+index 8abf91164..08e6e1a1e 100644
+--- a/src/native/libs/System.Native/pal_networking.c
++++ b/src/native/libs/System.Native/pal_networking.c
+@@ -681,7 +681,24 @@ int32_t SystemNative_GetHostName(uint8_t* name, int32_t nameLength)
+     assert(nameLength > 0);
+ 
+     size_t unsignedSize = (uint32_t)nameLength;
++#if defined(TARGET_PS5)
++    // The console has no host name; use $HOSTNAME (set by the PS5 host, default "ps5").
++    int result = gethostname((char*)name, unsignedSize);
++    const char* fallback = getenv("HOSTNAME");
++    if (result == 0 && name[0] == '\0' && fallback != NULL && fallback[0] != '\0')
++    {
++        size_t len = strlen(fallback);
++        if (len >= unsignedSize)
++        {
++            errno = ENAMETOOLONG;
++            return -1;
++        }
++        memcpy(name, fallback, len + 1);
++    }
++    return result;
++#else
+     return gethostname((char*)name, unsignedSize);
++#endif
+ #else // HAVE_GETHOSTNAME
+     (void)name;
+     (void)nameLength;
 diff --git a/src/native/libs/System.Native/pal_networkstatistics.c b/src/native/libs/System.Native/pal_networkstatistics.c
-index 27d3220e1..1898b7b99 100644
+index 27d3220e1..9cc09499a 100644
 --- a/src/native/libs/System.Native/pal_networkstatistics.c
 +++ b/src/native/libs/System.Native/pal_networkstatistics.c
-@@ -409,7 +409,8 @@ int32_t SystemNative_GetActiveTcpConnectionInfos(NativeTcpConnectionInformation*
+@@ -376,7 +376,15 @@ int32_t SystemNative_GetActiveTcpConnectionInfos(NativeTcpConnectionInformation*
+ 
+     while (sysctlbyname(sysctlName, buffer, &estimatedSize, newp, newlen) != 0)
+     {
++        int sysctlError = errno;
+         free(buffer);
++        if (sysctlError != ENOMEM || estimatedSize == 0)
++        {
++            // Only a too-small buffer is worth retrying (a kernel without the sysctl, such as the PS5's, would loop
++            // forever).
++            errno = sysctlError == ENOMEM ? ENOTSUP : sysctlError;
++            return -1;
++        }
+         size_t tmpEstimatedSize;
+         if (!multiply_s(estimatedSize, (size_t)2, &tmpEstimatedSize) ||
+             (buffer = (uint8_t*)malloc(estimatedSize * sizeof(uint8_t))) == NULL)
+@@ -409,7 +417,8 @@ int32_t SystemNative_GetActiveTcpConnectionInfos(NativeTcpConnectionInformation*
          NativeTcpConnectionInformation* ntci = &infos[connectionIndex];
          struct xtcpcb* head_xtcpb = (struct xtcpcb*)xHeadPtr;
  
@@ -1149,7 +2581,23 @@ index 27d3220e1..1898b7b99 100644
          struct xinpcb* in_pcb =  &head_xtcpb->xt_inp;
          if ((in_pcb->inp_vflag & INP_IPV6) == INP_IPV6)
          {
-@@ -525,7 +526,7 @@ int32_t SystemNative_GetActiveUdpListeners(IPEndPointInfo* infos, int32_t* infoC
+@@ -490,7 +499,15 @@ int32_t SystemNative_GetActiveUdpListeners(IPEndPointInfo* infos, int32_t* infoC
+ 
+     while (sysctlbyname(sysctlName, buffer, &estimatedSize, newp, newlen) != 0)
+     {
++        int sysctlError = errno;
+         free(buffer);
++        if (sysctlError != ENOMEM || estimatedSize == 0)
++        {
++            // Only a too-small buffer is worth retrying (a kernel without the sysctl, such as the PS5's, would loop
++            // forever).
++            errno = sysctlError == ENOMEM ? ENOTSUP : sysctlError;
++            return -1;
++        }
+         size_t tmpEstimatedSize;
+         if (!multiply_s(estimatedSize, (size_t)2, &tmpEstimatedSize) ||
+             (buffer = (uint8_t*)malloc(estimatedSize * sizeof(uint8_t))) == NULL)
+@@ -525,7 +542,7 @@ int32_t SystemNative_GetActiveUdpListeners(IPEndPointInfo* infos, int32_t* infoC
          // We also exclude sockets where remote info exist e.g. connect() was called to get
          // behavior similar to TCP.
  
@@ -1158,6 +2606,38 @@ index 27d3220e1..1898b7b99 100644
          if (head_xinpcb->inp_inc.inc_ie.ie_lport == 0 || head_xinpcb->inp_inc.inc_ie.ie_fport != 0)
          {
              continue;
+diff --git a/src/native/libs/configure.cmake b/src/native/libs/configure.cmake
+index a8c20b627..8e86d105d 100644
+--- a/src/native/libs/configure.cmake
++++ b/src/native/libs/configure.cmake
+@@ -1015,7 +1015,12 @@ check_symbol_exists(
+ set (CMAKE_REQUIRED_LIBRARIES ${PREVIOUS_CMAKE_REQUIRED_LIBRARIES})
+ 
+ set (HAVE_INOTIFY 0)
+-if (HAVE_INOTIFY_INIT AND HAVE_INOTIFY_ADD_WATCH AND HAVE_INOTIFY_RM_WATCH)
++if (CLR_CMAKE_TARGET_PS5)
++    # System.Native/pal_inotify_ps5.c emulates inotify by polling (FileSystemWatcher).
++    set (HAVE_INOTIFY 1)
++    set (HAVE_IN_EXCL_UNLINK 1)
++    set (INOTIFY_RM_WATCH_WD_UNSIGNED 0)
++elseif (HAVE_INOTIFY_INIT AND HAVE_INOTIFY_ADD_WATCH AND HAVE_INOTIFY_RM_WATCH)
+     set (HAVE_INOTIFY 1)
+ elseif (CLR_CMAKE_TARGET_LINUX AND NOT CLR_CMAKE_TARGET_BROWSER AND NOT CLR_CMAKE_TARGET_WASI)
+     message(FATAL_ERROR "Cannot find inotify functions on a Linux platform.")
+@@ -1124,6 +1129,13 @@ check_c_source_compiles(
+     "
+     HAVE_TERMIOS2)
+ 
++if (CLR_CMAKE_TARGET_PS5)
++    # The PS5 libc exports these, but they are broken stubs: they return garbage (e.g. 3, 13) without setting
++    # errno (native/probes/sysprobe). futimes/lutimes/utimes work, so use the timeval fallbacks.
++    set(HAVE_FUTIMENS 0)
++    set(HAVE_UTIMENSAT 0)
++endif()
++
+ configure_file(
+     ${CMAKE_CURRENT_SOURCE_DIR}/Common/pal_config.h.in
+     ${CMAKE_CURRENT_BINARY_DIR}/Common/pal_config.h)
 diff --git a/src/native/minipal/getexepath.h b/src/native/minipal/getexepath.h
 index c06428124..aa273e390 100644
 --- a/src/native/minipal/getexepath.h

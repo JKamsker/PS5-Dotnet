@@ -1,8 +1,9 @@
 """Deploy the .NET runtime files and an app to the PS5, and run ps5host.
 
 Usage (from Git Bash: prefix with MSYS_NO_PATHCONV=1):
-  python port/deploy.py framework                 upload out/dotnet/shared -> /data/dotnet/shared (skips same-size files)
+  python port/deploy.py framework                 upload out/dotnet/shared -> /data/dotnet/shared (skips files already current on the console)
   python port/deploy.py aspnetcore                upload out/dotnet/aspnetcore -> /data/dotnet/aspnetcore
+  python port/deploy.py data                      upload tzdata, CA bundle and ICU data (zoneinfo/, ssl/, icu/; see stage-data.sh)
   python port/deploy.py app <dir> <name>          upload an app folder -> /data/dotnet/apps/<name> (always all files)
   python port/deploy.py conf <name> [k=v ...]     write /data/dotnet/ps5host.conf for app <name>
                                                   (aspnetcore=1 adds the ASP.NET Core framework folder)
@@ -25,12 +26,16 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 from wfm import Wfm  # noqa: E402
 
+# App output is UTF-8 (culture names, symbols); the Windows console code page cannot print all of it.
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 HOST = os.environ.get("PS5_HOST", "10.0.0.148")
 WFM = Wfm(HOST)
 WFM_ELF = "/data/pldmgr/payloads/ps5-web-file-manager/ps5-web-file-manager_v1.12.elf"
 REMOTE_ROOT = "/data/dotnet"
 LOG_PORT = 5100
-FORCE = os.environ.get("DEPLOY_FORCE") == "1"  # re-upload files even if the size matches
+FORCE = os.environ.get("DEPLOY_FORCE") == "1"  # re-upload every file
+UPLOAD_ATTEMPTS = 4
 PID_FILE = os.path.join(ROOT, "out", "ps5host.pid")
 PID_PREFIX = "ps5host: start pid="
 
@@ -76,8 +81,29 @@ def remote_listing(path):
     result = {}
     for e in entries or []:
         if isinstance(e, dict) and "name" in e:
-            result[e["name"]] = e.get("size", -1)
+            result[e["name"]] = (e.get("size", -1), e.get("mtime", 0))
     return result
+
+
+def is_current(local_path, remote):
+    """The console copy is current if it has the same size and was written after the local file changed."""
+    if remote is None:
+        return False
+    size, mtime = remote
+    return size == os.path.getsize(local_path) and mtime >= int(os.path.getmtime(local_path))
+
+
+def put_with_retry(local_path, remote_dir, attempts=UPLOAD_ATTEMPTS):
+    for attempt in range(1, attempts + 1):
+        try:
+            WFM.put(local_path, remote_dir)
+            return
+        except Exception as e:  # the file manager drops connections now and then, mostly on big files
+            if attempt == attempts:
+                raise
+            print(f"  retry {attempt}/{attempts - 1} for {os.path.basename(local_path)}: {e}")
+            time.sleep(2 * attempt)
+            wfm_start()  # the file manager may have exited; reload it through the Payload Manager
 
 
 def ensure_dir(path):
@@ -98,9 +124,9 @@ def upload_dir(local_dir, remote_dir, force=False):
         if os.path.isdir(p):
             upload_dir(p, f"{remote_dir}/{n}", force)
             continue
-        if not (force or FORCE) and existing.get(n) == os.path.getsize(p):
+        if not (force or FORCE) and is_current(p, existing.get(n)):
             continue
-        WFM.put(p, remote_dir)
+        put_with_retry(p, remote_dir)
         sent += 1
     print(f"{remote_dir}: {sent} uploaded, {len(names) - sent} unchanged")
 
@@ -109,7 +135,7 @@ def write_remote_text(remote_path, text):
     tmp = os.path.join(ROOT, "out", os.path.basename(remote_path))
     with open(tmp, "w", newline="\n") as f:
         f.write(text)
-    WFM.put(tmp, remote_path.rsplit("/", 1)[0])
+    put_with_retry(tmp, remote_path.rsplit("/", 1)[0])
     print(f"{tmp} -> {remote_path} ({len(text)}B)")
 
 
@@ -188,6 +214,11 @@ def main(argv):
         elif cmd == "ls":
             for name, size in sorted((remote_listing(args[0]) or {}).items()):
                 print(f"{size:>12}  {name}")
+        elif cmd == "data":
+            for sub in ("zoneinfo", "ssl", "icu"):
+                local = os.path.join(ROOT, "out", "dotnet", sub)
+                if os.path.isdir(local):
+                    upload_dir(local, f"{REMOTE_ROOT}/{sub}")
         elif cmd == "aspnetcore":
             upload_dir(os.path.join(ROOT, "out", "dotnet", "aspnetcore"), f"{REMOTE_ROOT}/aspnetcore")
         elif cmd == "app":
