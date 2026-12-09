@@ -1,0 +1,11 @@
+# dotnet/runtime clone: recreate from port/patches (see port/README.md)
+/port/runtime/
+/port/.sync-list
+# build output and console logs
+/out/
+bin/
+obj/
+/samples/*/out/
+# compiled probe payloads (rebuild with make in native/probes)
+/native/probes/*.elf
+__pycache__/

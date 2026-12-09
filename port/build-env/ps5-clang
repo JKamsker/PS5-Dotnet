@@ -1,0 +1,13 @@
+#!/bin/bash
+# Wrapper around the SDK's prospero-clang / prospero-clang++.
+# The SDK wrapper appends crt1.o whenever it sees a source file and no -c, which breaks
+# preprocess-only runs (-E: "cannot specify -o when generating multiple output files").
+case "$(basename "$0")" in
+  *clang++) real="$PS5_PAYLOAD_SDK/bin/prospero-clang++" ;;
+  *)        real="$PS5_PAYLOAD_SDK/bin/prospero-clang" ;;
+esac
+extra=()
+for a in "$@"; do
+  case "$a" in -E|-S|-M|-MM) extra=(-nostartfiles -Wno-unused-command-line-argument) ;; esac
+done
+exec "$real" "${extra[@]}" "$@"

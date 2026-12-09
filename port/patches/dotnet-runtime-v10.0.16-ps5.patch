@@ -1,0 +1,1247 @@
+diff --git a/eng/common/cross/toolchain.cmake b/eng/common/cross/toolchain.cmake
+index f65c689f6..5fa57dced 100644
+--- a/eng/common/cross/toolchain.cmake
++++ b/eng/common/cross/toolchain.cmake
+@@ -13,7 +13,14 @@ set(TARGET_ARCH_NAME $ENV{TARGET_BUILD_ARCH})
+ 
+ file(GLOB OPENBSD_PROBE "${CROSS_ROOTFS}/etc/signify/openbsd-*.pub")
+ 
+-if(EXISTS ${CROSS_ROOTFS}/bin/freebsd-version)
++if(DEFINED ENV{CLR_PS5} AND DEFINED ENV{PS5_PAYLOAD_SDK})
++  # PS5 port: FreeBSD 11.4-derived userland from ps5-payload-sdk, compiled with clang's x86_64-sie-ps5 target.
++  set(CMAKE_SYSTEM_NAME FreeBSD)
++  set(FREEBSD 1)
++  set(PS5 1)
++  set(PS5_PAYLOAD_SDK $ENV{PS5_PAYLOAD_SDK})
++  set(CROSS_ROOTFS "${PS5_PAYLOAD_SDK}/target")
++elseif(EXISTS ${CROSS_ROOTFS}/bin/freebsd-version)
+   set(CMAKE_SYSTEM_NAME FreeBSD)
+   set(FREEBSD 1)
+ elseif(OPENBSD_PROBE)
+@@ -201,6 +208,23 @@ if(ANDROID)
+ 
+     # include official NDK toolchain script
+     include(${CROSS_ROOTFS}/../build/cmake/android.toolchain.cmake)
++elseif(PS5)
++    # The SDK wrappers add -target x86_64-sie-ps5, the sysroot, emulated TLS and the CRT/libs at link time.
++    # Thin wrappers around prospero-clang(++) (port/build-env/ps5-clang): no CRT on preprocess-only runs.
++    set(CMAKE_C_COMPILER "/opt/ps5-wrap/ps5-clang")
++    set(CMAKE_CXX_COMPILER "/opt/ps5-wrap/ps5-clang++")
++    set(CMAKE_ASM_COMPILER "/opt/ps5-wrap/ps5-clang")
++    set(CMAKE_AR "${PS5_PAYLOAD_SDK}/bin/prospero-ar")
++    set(CMAKE_RANLIB "${PS5_PAYLOAD_SDK}/bin/prospero-ranlib")
++    set(CMAKE_NM "${PS5_PAYLOAD_SDK}/bin/prospero-nm")
++    set(CMAKE_OBJCOPY "${PS5_PAYLOAD_SDK}/bin/prospero-objcopy")
++    set(CMAKE_STRIP "${PS5_PAYLOAD_SDK}/bin/prospero-strip")
++    # The wrapper passes --sysroot/-isysroot itself; only point find_* at the SDK target dir.
++    set(CMAKE_FIND_ROOT_PATH "${CROSS_ROOTFS}")
++    # FreeBSD 11 stdio hides getline/dprintf unless asked for.
++    # FEATURE_EMULATED_TLS: the SDK compiles with -femulated-tls, so asm must not use @TLSGD/__tls_get_addr.
++    add_compile_definitions(TARGET_PS5=1 _WITH_GETLINE _WITH_DPRINTF FEATURE_EMULATED_TLS)
++    set(CLR_CMAKE_TARGET_PS5 1)
+ elseif(FREEBSD OR OPENBSD)
+     # we cross-compile by instructing clang
+     set(CMAKE_C_COMPILER_TARGET ${TOOLCHAIN})
+diff --git a/eng/common/native/init-compiler.sh b/eng/common/native/init-compiler.sh
+index 9a0e1f2b4..e116ccfae 100644
+--- a/eng/common/native/init-compiler.sh
++++ b/eng/common/native/init-compiler.sh
+@@ -130,7 +130,10 @@ if [ -z "$CC" ]; then
+     exit 1
+ fi
+ 
+-if [ "$__baseOS" != "Darwin" ]; then
++if [ -n "$CLR_PS5" ]; then
++    # PS5: the SDK wrapper drives prospero-lld itself and rejects -fuse-ld.
++    CC=/opt/ps5-wrap/ps5-clang; CXX=/opt/ps5-wrap/ps5-clang++
++elif [ "$__baseOS" != "Darwin" ]; then
+     # On Darwin, we always want to use the Apple linker.
+ 
+     # Only lld version >= 9 can be considered stable. lld supports s390x starting from 18.0.
+diff --git a/eng/native/tryrun.cmake b/eng/native/tryrun.cmake
+index 2397f8dcc..6922c1bfe 100644
+--- a/eng/native/tryrun.cmake
++++ b/eng/native/tryrun.cmake
+@@ -32,7 +32,7 @@ if(NOT DEFINED ANDROID_BUILD)
+     EXISTS ${CROSS_ROOTFS}/usr/lib/gcc/riscv64-alpine-linux-musl)
+ 
+     set(ALPINE_LINUX 1)
+-  elseif(EXISTS ${CROSS_ROOTFS}/bin/freebsd-version)
++  elseif(DEFINED ENV{CLR_PS5} OR EXISTS ${CROSS_ROOTFS}/bin/freebsd-version)
+     set(FREEBSD 1)
+     set(CMAKE_SYSTEM_NAME FreeBSD)
+     set(CLR_CMAKE_TARGET_OS freebsd)
+diff --git a/src/coreclr/CMakeLists.txt b/src/coreclr/CMakeLists.txt
+index b1433e14d..348e223f5 100644
+--- a/src/coreclr/CMakeLists.txt
++++ b/src/coreclr/CMakeLists.txt
+@@ -67,7 +67,7 @@ include(components.cmake)
+ #---------------------------
+ # Build the single file host
+ #---------------------------
+-if(NOT CLR_CROSS_COMPONENTS_BUILD AND NOT CLR_CMAKE_TARGET_MACCATALYST AND NOT CLR_CMAKE_TARGET_IOS AND NOT CLR_CMAKE_TARGET_TVOS AND NOT CLR_CMAKE_TARGET_ARCH_WASM)
++if(NOT CLR_CROSS_COMPONENTS_BUILD AND NOT CLR_CMAKE_TARGET_MACCATALYST AND NOT CLR_CMAKE_TARGET_IOS AND NOT CLR_CMAKE_TARGET_TVOS AND NOT CLR_CMAKE_TARGET_ARCH_WASM AND NOT CLR_CMAKE_TARGET_PS5)
+   set(CLR_SINGLE_FILE_HOST_ONLY 1)
+   add_subdirectory(${CLR_SRC_NATIVE_DIR}/corehost/apphost/static Corehost.Static)
+   add_dependencies(runtime singlefilehost)
+diff --git a/src/coreclr/dlls/mscoree/coreclr/CMakeLists.txt b/src/coreclr/dlls/mscoree/coreclr/CMakeLists.txt
+index 8b937537c..ea93e84dc 100644
+--- a/src/coreclr/dlls/mscoree/coreclr/CMakeLists.txt
++++ b/src/coreclr/dlls/mscoree/coreclr/CMakeLists.txt
+@@ -106,7 +106,7 @@ set(CORECLR_LIBRARIES
+     ${LIB_CDAC_CONTRACT_DESCRIPTOR}
+ )
+ 
+-if(CLR_CMAKE_TARGET_ARCH_AMD64)
++if(CLR_CMAKE_TARGET_ARCH_AMD64 AND NOT CLR_CMAKE_TARGET_PS5)
+     list(APPEND CORECLR_LIBRARIES
+         gc_vxsort
+     )
+diff --git a/src/coreclr/gc/CMakeLists.txt b/src/coreclr/gc/CMakeLists.txt
+index 3885bb978..5fd65e433 100644
+--- a/src/coreclr/gc/CMakeLists.txt
++++ b/src/coreclr/gc/CMakeLists.txt
+@@ -35,7 +35,7 @@ else()
+     windows/Native.rc)
+ endif(CLR_CMAKE_HOST_UNIX)
+ 
+-if (CLR_CMAKE_TARGET_ARCH_AMD64)
++if (CLR_CMAKE_TARGET_ARCH_AMD64 AND NOT CLR_CMAKE_TARGET_PS5)
+   add_subdirectory(vxsort)
+ endif (CLR_CMAKE_TARGET_ARCH_AMD64)
+ 
+@@ -92,7 +92,7 @@ set (GC_LINK_LIBRARIES
+     gc_pal
+     minipal)
+ 
+-if(CLR_CMAKE_TARGET_ARCH_AMD64)
++if(CLR_CMAKE_TARGET_ARCH_AMD64 AND NOT CLR_CMAKE_TARGET_PS5)
+     list(APPEND GC_LINK_LIBRARIES
+         gc_vxsort
+     )
+diff --git a/src/coreclr/gc/gc.cpp b/src/coreclr/gc/gc.cpp
+index 8e16f7233..6b7a33db0 100644
+--- a/src/coreclr/gc/gc.cpp
++++ b/src/coreclr/gc/gc.cpp
+@@ -42,7 +42,7 @@
+ #endif // defined(FEATURE_SVR_GC)
+ #endif // __INTELLISENSE__
+ 
+-#ifdef TARGET_AMD64
++#if defined(TARGET_AMD64) && !defined(TARGET_PS5)
+ #include "vxsort/do_vxsort.h"
+ #endif
+ 
+@@ -55,7 +55,7 @@ namespace WKS {
+ #include "gcimpl.h"
+ #include "gcpriv.h"
+ 
+-#ifdef TARGET_AMD64
++#if defined(TARGET_AMD64) && !defined(TARGET_PS5)
+ #define USE_VXSORT
+ #else
+ #define USE_INTROSORT
+diff --git a/src/coreclr/gc/unix/gcenv.unix.cpp b/src/coreclr/gc/unix/gcenv.unix.cpp
+index 59de577fb..fe2cfece0 100644
+--- a/src/coreclr/gc/unix/gcenv.unix.cpp
++++ b/src/coreclr/gc/unix/gcenv.unix.cpp
+@@ -2,6 +2,7 @@
+ // The .NET Foundation licenses this file to you under the MIT license.
+ 
+ #define _WITH_GETLINE
++#include <minipal/ps5.h>
+ #include <cstdint>
+ #include <cstddef>
+ #include <cstdio>
+@@ -319,8 +320,15 @@ bool GCToOSInterface::Initialize()
+ 
+ #else // HAVE_SCHED_GETAFFINITY
+ 
++#if defined(TARGET_PS5)
++    uint64_t ps5Mask = minipal_ps5_affinity_mask();
++#endif
+     for (size_t i = 0; i < configuredCpuCount; i++)
+     {
++#if defined(TARGET_PS5)
++        if (ps5Mask != 0 && (i >= 64 || (ps5Mask & (1ull << i)) == 0))
++            continue;
++#endif
+         g_processAffinitySet.Add(i);
+     }
+ 
+@@ -353,7 +361,9 @@ bool GCToOSInterface::Initialize()
+ #endif
+ 
+     // Get the physical memory size
+-#if HAVE_SYSCONF && HAVE__SC_PHYS_PAGES
++#if defined(TARGET_PS5)
++    g_totalPhysicalMemSize = minipal_ps5_physical_memory();
++#elif HAVE_SYSCONF && HAVE__SC_PHYS_PAGES
+     long pages = sysconf(_SC_PHYS_PAGES);
+     if (pages == -1)
+     {
+@@ -1102,7 +1112,7 @@ size_t GCToOSInterface::GetCacheSizePerLogicalCpu(bool trueSize)
+ //  true if setting the affinity was successful, false otherwise.
+ bool GCToOSInterface::SetThreadAffinity(uint16_t procNo)
+ {
+-#if HAVE_SCHED_SETAFFINITY || HAVE_PTHREAD_SETAFFINITY_NP
++#if (HAVE_SCHED_SETAFFINITY || HAVE_PTHREAD_SETAFFINITY_NP) && !defined(TARGET_PS5)
+ 
+     cpu_set_t* pCpuSet = CPU_ALLOC(g_configuredCpuCount);
+     size_t cpuSetSize = CPU_ALLOC_SIZE(g_configuredCpuCount);
+diff --git a/src/coreclr/hosts/CMakeLists.txt b/src/coreclr/hosts/CMakeLists.txt
+index 4be3bbe8b..ba5753909 100644
+--- a/src/coreclr/hosts/CMakeLists.txt
++++ b/src/coreclr/hosts/CMakeLists.txt
+@@ -8,4 +8,7 @@ else()
+   endif(CLR_CMAKE_HOST_WIN32)
+ 
+   add_subdirectory(corerun)
++  if(CLR_CMAKE_TARGET_PS5)
++    add_subdirectory(ps5host)
++  endif()
+ endif()
+diff --git a/src/coreclr/hosts/ps5host/CMakeLists.txt b/src/coreclr/hosts/ps5host/CMakeLists.txt
+new file mode 100644
+index 000000000..1eafa4eb8
+--- /dev/null
++++ b/src/coreclr/hosts/ps5host/CMakeLists.txt
+@@ -0,0 +1,32 @@
++# PS5 payload host: one static ELF with the runtime, the JIT and the native library shims.
++project(ps5host)
++
++add_executable_clr(ps5host ps5host.cpp ps5compat.c)
++
++# Same native libs the single-file host links on Unix, minus GSSAPI/OpenSSL (not available on PS5).
++target_link_libraries(ps5host PRIVATE
++    coreclr_static
++    gcinfo
++
++    System.Native-Static
++    System.IO.Compression.Native-Static
++    System.Globalization.Native-Static
++    coreclrpal_dac
++    corguids
++    dbgutil
++    nativeresourcestring
++)
++
++include(${CLR_SRC_NATIVE_DIR}/libs/System.IO.Compression.Native/extra_libs.cmake)
++set(PS5HOST_EXTRA_LIBS)
++append_extra_compression_libs(PS5HOST_EXTRA_LIBS)
++target_link_libraries(ps5host PRIVATE ${PS5HOST_EXTRA_LIBS})
++
++# Keep the runtime's data exports alive (as singlefilehost does).
++target_link_options(ps5host PRIVATE
++    -Wl,-u,DotNetRuntimeInfo
++    -Wl,-u,g_dacTable
++    -Wl,-u,MetaDataGetDispenser
++    -Wl,-u,DotNetRuntimeContractDescriptor)
++
++install_clr(TARGETS ps5host DESTINATIONS . COMPONENT runtime)
+diff --git a/src/coreclr/hosts/ps5host/ps5compat.c b/src/coreclr/hosts/ps5host/ps5compat.c
+new file mode 100644
+index 000000000..38b2b2f51
+--- /dev/null
++++ b/src/coreclr/hosts/ps5host/ps5compat.c
+@@ -0,0 +1,97 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++// libc functions the runtime uses that the ps5-payload-sdk (FreeBSD 11 headers, PS5 libc) does not provide.
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/types.h>
++
++ssize_t getdelim(char** lineptr, size_t* n, int delim, FILE* stream)
++{
++    if (lineptr == NULL || n == NULL || stream == NULL)
++    {
++        errno = EINVAL;
++        return -1;
++    }
++    size_t len = 0;
++    int c;
++    while ((c = fgetc(stream)) != EOF)
++    {
++        if (len + 2 > *n || *lineptr == NULL)
++        {
++            size_t newSize = *n < 128 ? 128 : *n * 2;
++            char* p = (char*)realloc(*lineptr, newSize);
++            if (p == NULL)
++            {
++                errno = ENOMEM;
++                return -1;
++            }
++            *lineptr = p;
++            *n = newSize;
++        }
++        (*lineptr)[len++] = (char)c;
++        if (c == delim)
++            break;
++    }
++    if (len == 0)
++        return -1;
++    (*lineptr)[len] = '\0';
++    return (ssize_t)len;
++}
++
++ssize_t getline(char** lineptr, size_t* n, FILE* stream)
++{
++    return getdelim(lineptr, n, '\n', stream);
++}
++
++#include <grp.h>
++#include <link.h>
++#include <signal.h>
++#include <string.h>
++#include <sys/wait.h>
++
++// Process waiting by id type is not in the SDK; System.Diagnostics.Process cannot spawn children here anyway.
++int waitid(idtype_t idtype, id_t id, siginfo_t* infop, int options)
++{
++    (void)idtype;
++    (void)id;
++    (void)infop;
++    (void)options;
++    errno = ENOSYS;
++    return -1;
++}
++
++// No group database in a payload.
++struct group* getgrent(void) { return NULL; }
++int setgrent(void) { return 0; }
++void endgrent(void) {}
++
++// dl_iterate_phdr is missing from the SDK. The payload is a single static image, so report that image only,
++// found through the linker-provided ELF header symbol (if the header is part of a loaded segment).
++extern const Elf64_Ehdr __ehdr_start __attribute__((weak));
++
++int dl_iterate_phdr(int (*callback)(struct dl_phdr_info* info, size_t size, void* data), void* data)
++{
++    const Elf64_Ehdr* ehdr = &__ehdr_start;
++    if (ehdr == NULL || memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0)
++        return 0;
++    const Elf64_Phdr* phdr = (const Elf64_Phdr*)((const char*)ehdr + ehdr->e_phoff);
++    // Load bias: the first PT_LOAD with offset 0 maps the ELF header at its p_vaddr.
++    Elf64_Addr bias = (Elf64_Addr)(uintptr_t)ehdr;
++    for (int i = 0; i < ehdr->e_phnum; i++)
++    {
++        if (phdr[i].p_type == PT_LOAD && phdr[i].p_offset == 0)
++        {
++            bias = (Elf64_Addr)(uintptr_t)ehdr - phdr[i].p_vaddr;
++            break;
++        }
++    }
++    struct dl_phdr_info info;
++    memset(&info, 0, sizeof(info));
++    info.dlpi_addr = bias;
++    info.dlpi_name = "";
++    info.dlpi_phdr = phdr;
++    info.dlpi_phnum = ehdr->e_phnum;
++    return callback(&info, sizeof(info), data);
++}
+diff --git a/src/coreclr/hosts/ps5host/ps5host.cpp b/src/coreclr/hosts/ps5host/ps5host.cpp
+new file mode 100644
+index 000000000..7c8373200
+--- /dev/null
++++ b/src/coreclr/hosts/ps5host/ps5host.cpp
+@@ -0,0 +1,355 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++// ps5host: a statically linked CoreCLR host that runs as a PS5 payload (elfldr / Payload Manager).
++//
++// A payload gets no command line and an empty environment, so everything comes from a config file
++// (default /data/dotnet/ps5host.conf, key=value lines):
++//   app=/data/dotnet/apps/hello/hello.dll   managed entry assembly (required)
++//   framework=/data/dotnet/shared            framework folders, ':'-separated; the first one holds
++//                                            System.Private.CoreLib.dll (e.g. /data/dotnet/shared:/data/dotnet/aspnetcore)
++//   memory_mb=3072                           what the GC treats as physical memory
++//   heap_hard_limit_mb=512                   GC heap hard limit (System.GC.HeapHardLimit)
++//   gc_region_range_mb=1024                  GC address reservation (System.GC.RegionRange), default 2x the limit.
++//                                            Reserved address space counts against the payload's memory budget.
++//   log_tcp=10.0.0.10:5555                   send stdout/stderr to this TCP sink (optional)
++//   log_listen=5100                          or: listen here and wait log_wait_s seconds for a log client
++//   log_file=/data/dotnet/logs/ps5host.log   otherwise (or if the TCP connect fails) append here
++//   env.NAME=value                           set an environment variable before starting the runtime
++//   prop.NAME=value                          extra runtime property (AppContext switch)
++//   arg=...                                  argument passed to Main (repeatable)
++
++#include <arpa/inet.h>
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <netinet/in.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <string>
++#include <vector>
++
++#include "coreclrhost.h"
++
++extern "C" const void* SystemResolveDllImport(const char* name);
++extern "C" const void* CompressionResolveDllImport(const char* name);
++
++namespace
++{
++    const char kDefaultConfig[] = "/data/dotnet/ps5host.conf";
++    const char kDefaultFramework[] = "/data/dotnet/shared";
++    const char kDefaultLogFile[] = "/data/dotnet/logs/ps5host.log";
++    const unsigned long kDefaultMemoryMb = 3072;
++    const unsigned long kDefaultHeapHardLimitMb = 512;
++
++    struct Config
++    {
++        std::string app;
++        std::string framework = kDefaultFramework;
++        std::string logTcp;
++        int logListen = 0;
++        int logWaitSeconds = 20;
++        std::string logFile = kDefaultLogFile;
++        unsigned long memoryMb = kDefaultMemoryMb;
++        unsigned long heapHardLimitMb = kDefaultHeapHardLimitMb;
++        unsigned long gcRegionRangeMb = 0;
++        std::vector<std::pair<std::string, std::string>> env;
++        std::vector<std::pair<std::string, std::string>> props;
++        std::vector<std::string> args;
++    };
++
++    std::string Trim(const std::string& s)
++    {
++        size_t b = s.find_first_not_of(" \t\r\n");
++        size_t e = s.find_last_not_of(" \t\r\n");
++        return b == std::string::npos ? std::string() : s.substr(b, e - b + 1);
++    }
++
++    bool LoadConfig(const char* path, Config& cfg, std::string& error)
++    {
++        FILE* f = fopen(path, "r");
++        if (f == nullptr)
++        {
++            error = std::string("cannot open config ") + path + ": " + strerror(errno);
++            return false;
++        }
++        char line[4096];
++        while (fgets(line, sizeof(line), f) != nullptr)
++        {
++            std::string l = Trim(line);
++            if (l.empty() || l[0] == '#')
++                continue;
++            size_t eq = l.find('=');
++            if (eq == std::string::npos)
++                continue;
++            std::string key = Trim(l.substr(0, eq));
++            std::string value = Trim(l.substr(eq + 1));
++            if (key == "app") cfg.app = value;
++            else if (key == "framework") cfg.framework = value;
++            else if (key == "log_tcp") cfg.logTcp = value;
++            else if (key == "log_listen") cfg.logListen = atoi(value.c_str());
++            else if (key == "log_wait_s") cfg.logWaitSeconds = atoi(value.c_str());
++            else if (key == "log_file") cfg.logFile = value;
++            else if (key == "memory_mb") cfg.memoryMb = strtoul(value.c_str(), nullptr, 10);
++            else if (key == "heap_hard_limit_mb") cfg.heapHardLimitMb = strtoul(value.c_str(), nullptr, 10);
++            else if (key == "gc_region_range_mb") cfg.gcRegionRangeMb = strtoul(value.c_str(), nullptr, 10);
++            else if (key == "arg") cfg.args.push_back(value);
++            else if (key.compare(0, 4, "env.") == 0) cfg.env.emplace_back(key.substr(4), value);
++            else if (key.compare(0, 5, "prop.") == 0) cfg.props.emplace_back(key.substr(5), value);
++        }
++        fclose(f);
++        if (cfg.app.empty())
++        {
++            error = "config has no app= line";
++            return false;
++        }
++        return true;
++    }
++
++    int ConnectTcp(const std::string& hostPort)
++    {
++        size_t colon = hostPort.rfind(':');
++        if (colon == std::string::npos)
++            return -1;
++        sockaddr_in addr = {};
++        addr.sin_family = AF_INET;
++        addr.sin_port = htons((uint16_t)atoi(hostPort.c_str() + colon + 1));
++        if (inet_pton(AF_INET, hostPort.substr(0, colon).c_str(), &addr.sin_addr) != 1)
++            return -1;
++        int s = socket(AF_INET, SOCK_STREAM, 0);
++        if (s < 0)
++            return -1;
++        if (connect(s, (sockaddr*)&addr, sizeof(addr)) != 0)
++        {
++            close(s);
++            return -1;
++        }
++        return s;
++    }
++
++    // Waits up to `seconds` for one client on `port`; returns the connected socket or -1.
++    int AcceptOne(int port, int seconds)
++    {
++        int s = socket(AF_INET, SOCK_STREAM, 0);
++        if (s < 0)
++            return -1;
++        int one = 1;
++        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++        sockaddr_in addr = {};
++        addr.sin_family = AF_INET;
++        addr.sin_port = htons((uint16_t)port);
++        if (bind(s, (sockaddr*)&addr, sizeof(addr)) != 0 || listen(s, 1) != 0)
++        {
++            close(s);
++            return -1;
++        }
++        fd_set fds;
++        FD_ZERO(&fds);
++        FD_SET(s, &fds);
++        timeval tv = {seconds, 0};
++        int c = select(s + 1, &fds, nullptr, nullptr, &tv) > 0 ? accept(s, nullptr, nullptr) : -1;
++        close(s);
++        return c;
++    }
++
++    // Payloads may start with fds 0-2 closed; the PAL duplicates all three at startup.
++    void EnsureStdFds()
++    {
++        for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; fd++)
++        {
++            if (fcntl(fd, F_GETFD) != -1)
++                continue;
++            int n = open("/dev/null", fd == STDIN_FILENO ? O_RDONLY : O_WRONLY);
++            if (n >= 0 && n != fd)
++            {
++                dup2(n, fd);
++                close(n);
++            }
++        }
++    }
++
++    // stdout/stderr go nowhere useful in a payload: send them to a TCP sink or a log file.
++    void RedirectOutput(const Config& cfg)
++    {
++        int fd = cfg.logTcp.empty() ? -1 : ConnectTcp(cfg.logTcp);
++        if (fd < 0 && cfg.logListen > 0)
++            fd = AcceptOne(cfg.logListen, cfg.logWaitSeconds);
++        if (fd < 0)
++        {
++            std::string dir = cfg.logFile.substr(0, cfg.logFile.rfind('/'));
++            mkdir(dir.c_str(), 0777);
++            fd = open(cfg.logFile.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0666);
++        }
++        if (fd < 0)
++            return;
++        dup2(fd, STDOUT_FILENO);
++        dup2(fd, STDERR_FILENO);
++        if (fd > STDERR_FILENO)
++            close(fd);
++        setvbuf(stdout, nullptr, _IONBF, 0);
++        setvbuf(stderr, nullptr, _IONBF, 0);
++    }
++
++    bool EndsWith(const char* s, const char* suffix)
++    {
++        size_t ls = strlen(s), lx = strlen(suffix);
++        return ls >= lx && strcmp(s + ls - lx, suffix) == 0;
++    }
++
++    // Assemblies already added win: app assemblies are listed after the framework and skipped on duplicates.
++    void AddAssemblies(const std::string& dir, std::string& tpa, std::vector<std::string>& seen)
++    {
++        DIR* d = opendir(dir.c_str());
++        if (d == nullptr)
++            return;
++        while (dirent* e = readdir(d))
++        {
++            if (!EndsWith(e->d_name, ".dll"))
++                continue;
++            std::string name = e->d_name;
++            bool dup = false;
++            for (const std::string& s : seen)
++                dup = dup || s == name;
++            if (dup)
++                continue;
++            seen.push_back(name);
++            if (!tpa.empty())
++                tpa += ':';
++            tpa += dir + "/" + name;
++        }
++        closedir(d);
++    }
++
++    const void* PInvokeOverride(const char* libraryName, const char* entryPointName)
++    {
++        if (strcmp(libraryName, "libSystem.Native") == 0)
++            return SystemResolveDllImport(entryPointName);
++        if (strcmp(libraryName, "libSystem.IO.Compression.Native") == 0)
++            return CompressionResolveDllImport(entryPointName);
++        return nullptr;
++    }
++
++    void ErrorWriter(const char* message)
++    {
++        printf("ps5host: runtime error: %s\n", message);
++    }
++
++    std::string Hex(unsigned long long v)
++    {
++        char buf[32];
++        snprintf(buf, sizeof(buf), "0x%llx", v);
++        return buf;
++    }
++
++    int Run(const Config& cfg)
++    {
++        std::string appDir = cfg.app.substr(0, cfg.app.rfind('/'));
++        std::vector<std::string> frameworks;
++        for (size_t start = 0; start <= cfg.framework.size();)
++        {
++            size_t end = cfg.framework.find(':', start);
++            if (end == std::string::npos)
++                end = cfg.framework.size();
++            if (end > start)
++                frameworks.push_back(cfg.framework.substr(start, end - start));
++            start = end + 1;
++        }
++        std::string tpa;
++        std::vector<std::string> seen;
++        for (const std::string& dir : frameworks)
++            AddAssemblies(dir, tpa, seen);
++        AddAssemblies(appDir, tpa, seen);
++        // Content root for ASP.NET Core and relative paths: the app folder (a payload starts in /).
++        if (chdir(appDir.c_str()) != 0)
++            printf("ps5host: chdir(%s) failed: %s\n", appDir.c_str(), strerror(errno));
++
++        // The PAL and GC read these (see src/native/minipal/ps5.h).
++        std::string exePath = frameworks.empty() ? std::string("/data/dotnet/ps5host.elf") : frameworks[0] + "/ps5host.elf";
++        setenv("DOTNET_PS5_MEMORY_MB", std::to_string(cfg.memoryMb).c_str(), 1);
++        setenv("DOTNET_PS5_EXE_PATH", exePath.c_str(), 1);
++        // No inotify on the PS5, so FileSystemWatcher throws; the generic host would use it for appsettings reload.
++        // Default it off; env.DOTNET_hostBuilder__reloadConfigOnChange in the config still wins.
++        setenv("DOTNET_hostBuilder__reloadConfigOnChange", "false", 0);
++        for (const auto& kv : cfg.env)
++            setenv(kv.first.c_str(), kv.second.c_str(), 1);
++
++        unsigned long regionRangeMb = cfg.gcRegionRangeMb != 0 ? cfg.gcRegionRangeMb : 2 * cfg.heapHardLimitMb;
++        std::vector<std::pair<std::string, std::string>> props = {
++            {"TRUSTED_PLATFORM_ASSEMBLIES", tpa},
++            {"APP_PATHS", appDir},
++            {"APP_CONTEXT_BASE_DIRECTORY", appDir + "/"},
++            {"NATIVE_DLL_SEARCH_DIRECTORIES", appDir + ":" + cfg.framework},
++            {"PLATFORM_RESOURCE_ROOTS", appDir},
++            {"RUNTIME_IDENTIFIER", "freebsd-x64"},
++            {"PINVOKE_OVERRIDE", Hex((unsigned long long)(uintptr_t)&PInvokeOverride)},
++            {"System.Globalization.Invariant", "true"},
++            {"System.GC.HeapHardLimit", Hex((unsigned long long)cfg.heapHardLimitMb * 1024 * 1024)},
++            // The GC would otherwise reserve 5x the hard limit up front, more than a payload can map.
++            {"System.GC.RegionRange", Hex((unsigned long long)regionRangeMb * 1024 * 1024)},
++        };
++        for (const auto& kv : cfg.props)
++            props.push_back(kv);
++
++        std::vector<const char*> keys, values;
++        for (const auto& kv : props)
++        {
++            keys.push_back(kv.first.c_str());
++            values.push_back(kv.second.c_str());
++        }
++
++        printf("ps5host: app=%s framework=%s memory=%lu MiB heap_hard_limit=%lu MiB region_range=%lu MiB\n",
++               cfg.app.c_str(), cfg.framework.c_str(), cfg.memoryMb, cfg.heapHardLimitMb, regionRangeMb);
++        coreclr_set_error_writer(&ErrorWriter);
++
++        void* hostHandle = nullptr;
++        unsigned int domainId = 0;
++        int hr = coreclr_initialize(exePath.c_str(), "ps5host", (int)keys.size(), keys.data(), values.data(),
++                                    &hostHandle, &domainId);
++        if (hr < 0)
++        {
++            printf("ps5host: coreclr_initialize failed: 0x%08x\n", (unsigned)hr);
++            return 0x80;
++        }
++        printf("ps5host: runtime initialized\n");
++
++        std::vector<const char*> argv;
++        for (const std::string& a : cfg.args)
++            argv.push_back(a.c_str());
++        unsigned int exitCode = 0;
++        hr = coreclr_execute_assembly(hostHandle, domainId, (int)argv.size(), argv.data(), cfg.app.c_str(), &exitCode);
++        if (hr < 0)
++        {
++            printf("ps5host: coreclr_execute_assembly failed: 0x%08x\n", (unsigned)hr);
++            exitCode = 0x81;
++        }
++        int latchedExitCode = 0;
++        hr = coreclr_shutdown_2(hostHandle, domainId, &latchedExitCode);
++        printf("ps5host: exit code %u (latched %d), shutdown 0x%08x\n", exitCode, latchedExitCode, (unsigned)hr);
++        return (int)exitCode;
++    }
++}
++
++int main(int argc, char** argv)
++{
++    const char* configPath = argc > 1 ? argv[1] : kDefaultConfig;
++    Config cfg;
++    std::string error;
++    bool ok = LoadConfig(configPath, cfg, error);
++    EnsureStdFds();
++    RedirectOutput(cfg);
++    time_t now = time(nullptr);
++    printf("ps5host: start pid=%d %s", (int)getpid(), ctime(&now));
++    if (!ok)
++    {
++        printf("ps5host: %s\n", error.c_str());
++        _exit(2);
++    }
++    // A payload that returns from main lingers; _exit ends it.
++    _exit(Run(cfg));
++}
+diff --git a/src/coreclr/inc/pedecoder.h b/src/coreclr/inc/pedecoder.h
+index 7aac8a84a..96103c098 100644
+--- a/src/coreclr/inc/pedecoder.h
++++ b/src/coreclr/inc/pedecoder.h
+@@ -114,6 +114,19 @@ inline CHECK CheckOverflow(RVA value1, COUNT_T value2)
+ 
+ #define IMAGE_FILE_MACHINE_NATIVE_NI (IMAGE_FILE_MACHINE_NATIVE ^ IMAGE_FILE_MACHINE_NATIVE_OS_OVERRIDE)
+ 
++#if defined(TARGET_PS5)
++// PS5 runs a FreeBSD build of the runtime, but the official framework packages (e.g. ASP.NET Core) only ship
++// ReadyToRun images compiled for Linux/macOS. Accept those as IL-only images: their native code is ignored.
++inline bool IsForeignOsReadyToRunMachine(WORD machine)
++{
++    return machine != IMAGE_FILE_MACHINE_NATIVE_NI &&
++        (machine == (IMAGE_FILE_MACHINE_NATIVE ^ 0x7B79) ||  // Linux
++         machine == (IMAGE_FILE_MACHINE_NATIVE ^ 0x4644) ||  // Apple
++         machine == (IMAGE_FILE_MACHINE_NATIVE ^ 0x1993) ||  // NetBSD
++         machine == (IMAGE_FILE_MACHINE_NATIVE ^ 0x1992));   // SunOS
++}
++#endif
++
+ // --------------------------------------------------------------------------------
+ // Types
+ // --------------------------------------------------------------------------------
+diff --git a/src/coreclr/inc/pedecoder.inl b/src/coreclr/inc/pedecoder.inl
+index 485d7661c..71c4f3501 100644
+--- a/src/coreclr/inc/pedecoder.inl
++++ b/src/coreclr/inc/pedecoder.inl
+@@ -1074,6 +1074,12 @@ inline void PEDecoder::GetPEKindAndMachine(DWORD * pdwPEKind, DWORD *pdwMachine)
+                     // Supply the original machine type to the assembly binder
+                     dwMachine = IMAGE_FILE_MACHINE_NATIVE;
+                 }
++#if defined(TARGET_PS5)
++                else if (IsForeignOsReadyToRunMachine((WORD)dwMachine))
++                {
++                    dwMachine = IMAGE_FILE_MACHINE_NATIVE;
++                }
++#endif
+ 
+                 if ((GetReadyToRunHeader()->CoreHeader.Flags & READYTORUN_FLAG_PLATFORM_NEUTRAL_SOURCE) != 0)
+                 {
+diff --git a/src/coreclr/pal/inc/unixasmmacrosamd64.inc b/src/coreclr/pal/inc/unixasmmacrosamd64.inc
+index 1d3d11c7d..69355bc13 100644
+--- a/src/coreclr/pal/inc/unixasmmacrosamd64.inc
++++ b/src/coreclr/pal/inc/unixasmmacrosamd64.inc
+@@ -428,7 +428,11 @@ C_FUNC(\Name\()_End):
+ .endm
+ 
+ .macro INLINE_GETTHREAD
++#ifdef FEATURE_EMULATED_TLS
++        call    C_FUNC(GetThreadHelper)
++#else
+         // Inlined version of call C_FUNC(RhpGetThread)
+         INLINE_GET_TLS_VAR t_CurrentThreadInfo
+         mov rax, [rax + OFFSETOF__ThreadLocalInfo__m_pThread]
++#endif
+ .endm
+diff --git a/src/coreclr/pal/src/CMakeLists.txt b/src/coreclr/pal/src/CMakeLists.txt
+index a850607a2..5d1b1f5e2 100644
+--- a/src/coreclr/pal/src/CMakeLists.txt
++++ b/src/coreclr/pal/src/CMakeLists.txt
+@@ -284,14 +284,21 @@ if(CLR_CMAKE_TARGET_OSX)
+   )
+ endif(CLR_CMAKE_TARGET_OSX)
+ 
+-if(CLR_CMAKE_TARGET_FREEBSD)
++if(CLR_CMAKE_TARGET_PS5)
++  # PS5 SDK: no librt; clock/shm functions live in libkernel.
++  target_link_libraries(coreclrpal
++    PUBLIC
++    pthread
++    ${UNWIND_LIBS}
++  )
++elseif(CLR_CMAKE_TARGET_FREEBSD)
+   target_link_libraries(coreclrpal
+     PUBLIC
+     pthread
+     rt
+     ${UNWIND_LIBS}
+   )
+-endif(CLR_CMAKE_TARGET_FREEBSD)
++endif(CLR_CMAKE_TARGET_PS5)
+ 
+ if(CLR_CMAKE_TARGET_HAIKU)
+   target_link_libraries(coreclrpal
+diff --git a/src/coreclr/pal/src/file/file.cpp b/src/coreclr/pal/src/file/file.cpp
+index 8d0cfa99f..f83c15439 100644
+--- a/src/coreclr/pal/src/file/file.cpp
++++ b/src/coreclr/pal/src/file/file.cpp
+@@ -13,6 +13,7 @@ Abstract:
+ 
+ --*/
+ 
++#include <minipal/ps5.h>
+ #include "pal/dbgmsg.h"
+ SET_DEFAULT_DEBUG_CHANNEL(FILE); // some headers have code with asserts, so do this first
+ 
+@@ -2416,7 +2417,11 @@ static HANDLE init_std_handle(HANDLE * pStd, FILE *stream)
+ 
+     /* duplicate the FILE *, so that we can fclose() in FILECloseHandle without
+        closing the original */
++#if defined(TARGET_PS5)
++    new_fd = minipal_ps5_dup_cloexec(fileno(stream));
++#else
+     new_fd = fcntl(fileno(stream), F_DUPFD_CLOEXEC, 0); // dup, but with CLOEXEC
++#endif
+     if(-1 == new_fd)
+     {
+         ERROR("dup() failed; errno is %d (%s)\n", errno, strerror(errno));
+diff --git a/src/coreclr/pal/src/include/pal/context.h b/src/coreclr/pal/src/include/pal/context.h
+index d72fbad95..fcfc30ec6 100644
+--- a/src/coreclr/pal/src/include/pal/context.h
++++ b/src/coreclr/pal/src/include/pal/context.h
+@@ -1010,28 +1010,39 @@ inline void *FPREG_Xstate_Hi16Zmm(const ucontext_t *uc, uint32_t *featureSize)
+ #else //__APPLE__
+ 
+     // For FreeBSD, as found in x86/ucontext.h
+-#define MCREG_Rbp(mc)	    ((mc).mc_rbp)
+-#define MCREG_Rip(mc)	    ((mc).mc_rip)
+-#define MCREG_Rsp(mc)	    ((mc).mc_rsp)
+-#define MCREG_Rsi(mc)       ((mc).mc_rsi)
+-#define MCREG_Rdi(mc)	    ((mc).mc_rdi)
+-#define MCREG_Rbx(mc)	    ((mc).mc_rbx)
+-#define MCREG_Rdx(mc)	    ((mc).mc_rdx)
+-#define MCREG_Rcx(mc)	    ((mc).mc_rcx)
+-#define MCREG_Rax(mc)	    ((mc).mc_rax)
+-#define MCREG_R8(mc)	    ((mc).mc_r8)
+-#define MCREG_R9(mc)	    ((mc).mc_r9)
+-#define MCREG_R10(mc)	    ((mc).mc_r10)
+-#define MCREG_R11(mc)	    ((mc).mc_r11)
+-#define MCREG_R12(mc)	    ((mc).mc_r12)
+-#define MCREG_R13(mc)	    ((mc).mc_r13)
+-#define MCREG_R14(mc)	    ((mc).mc_r14)
+-#define MCREG_R15(mc)	    ((mc).mc_r15)
+-#define MCREG_EFlags(mc)    ((mc).mc_rflags)
+-#define MCREG_SegCs(mc)     ((mc).mc_cs)
++#if defined(TARGET_PS5)
++#define NATIVE_MCONTEXT(mc)     (*(mcontext_t*)((char*)&(mc) + 0x30))
++#else
++#define NATIVE_MCONTEXT(mc)     (mc)
++#endif
++#define MCREG_Rbp(mc)	    (NATIVE_MCONTEXT(mc).mc_rbp)
++#define MCREG_Rip(mc)	    (NATIVE_MCONTEXT(mc).mc_rip)
++#define MCREG_Rsp(mc)	    (NATIVE_MCONTEXT(mc).mc_rsp)
++#define MCREG_Rsi(mc)       (NATIVE_MCONTEXT(mc).mc_rsi)
++#define MCREG_Rdi(mc)	    (NATIVE_MCONTEXT(mc).mc_rdi)
++#define MCREG_Rbx(mc)	    (NATIVE_MCONTEXT(mc).mc_rbx)
++#define MCREG_Rdx(mc)	    (NATIVE_MCONTEXT(mc).mc_rdx)
++#define MCREG_Rcx(mc)	    (NATIVE_MCONTEXT(mc).mc_rcx)
++#define MCREG_Rax(mc)	    (NATIVE_MCONTEXT(mc).mc_rax)
++#define MCREG_R8(mc)	    (NATIVE_MCONTEXT(mc).mc_r8)
++#define MCREG_R9(mc)	    (NATIVE_MCONTEXT(mc).mc_r9)
++#define MCREG_R10(mc)	    (NATIVE_MCONTEXT(mc).mc_r10)
++#define MCREG_R11(mc)	    (NATIVE_MCONTEXT(mc).mc_r11)
++#define MCREG_R12(mc)	    (NATIVE_MCONTEXT(mc).mc_r12)
++#define MCREG_R13(mc)	    (NATIVE_MCONTEXT(mc).mc_r13)
++#define MCREG_R14(mc)	    (NATIVE_MCONTEXT(mc).mc_r14)
++#define MCREG_R15(mc)	    (NATIVE_MCONTEXT(mc).mc_r15)
++#define MCREG_EFlags(mc)    (NATIVE_MCONTEXT(mc).mc_rflags)
++#define MCREG_SegCs(mc)     (NATIVE_MCONTEXT(mc).mc_cs)
+ 
+   // from x86/fpu.h: struct __envxmm64
++#if defined(TARGET_PS5)
++    // PS5 kernel: the signal ucontext is the FreeBSD 11 one with the mcontext moved 0x30 bytes further and
++    // 0x20 more bytes before the FXSAVE area (mc_len reports 0x480). Measured with native/probes/ctxprobe2.
++#define FPSTATE(uc)             ((savefpu*)((char*)(uc) + 0x140))
++#else
+ #define FPSTATE(uc)             ((savefpu*)((uc)->uc_mcontext.mc_fpstate))
++#endif
+ #define FPREG_ControlWord(uc)   FPSTATE(uc)->sv_env.en_cw
+ #define FPREG_StatusWord(uc)    FPSTATE(uc)->sv_env.en_sw
+ #define FPREG_TagWord(uc)       FPSTATE(uc)->sv_env.en_tw
+diff --git a/src/coreclr/pal/src/init/pal.cpp b/src/coreclr/pal/src/init/pal.cpp
+index 64fffbef6..fe0b123b5 100644
+--- a/src/coreclr/pal/src/init/pal.cpp
++++ b/src/coreclr/pal/src/init/pal.cpp
+@@ -266,11 +266,12 @@ InitializeDefaultStackSize()
+     }
+ #endif
+ 
+-#ifdef ENSURE_PRIMARY_STACK_SIZE
++#if defined(ENSURE_PRIMARY_STACK_SIZE) || defined(TARGET_PS5)
+     if (g_defaultStackSize == 0)
+     {
+         // Set the default minimum stack size for MUSL to the same value as we
+-        // use on Windows.
++        // use on Windows. The PS5's default pthread stack is only 64 KiB, less than the 128 KiB
++        // RuntimeHelpers.TryEnsureSufficientExecutionStack requires, so it needs the same treatment.
+         g_defaultStackSize = 1536 * 1024;
+     }
+ #endif // ENSURE_PRIMARY_STACK_SIZE
+diff --git a/src/coreclr/pal/src/map/map.cpp b/src/coreclr/pal/src/map/map.cpp
+index 8900ccd10..6d0280eb2 100644
+--- a/src/coreclr/pal/src/map/map.cpp
++++ b/src/coreclr/pal/src/map/map.cpp
+@@ -18,6 +18,7 @@ Abstract:
+ --*/
+ 
+ 
++#include <minipal/ps5.h>
+ #include "pal/palinternal.h"
+ #include "pal/dbgmsg.h"
+ #include "pal/init.h"
+@@ -467,7 +468,11 @@ CorUnix::InternalCreateFileMapping(
+             // information, though...
+             //
+ 
++#if defined(TARGET_PS5)
++            UnixFd = minipal_ps5_dup_cloexec(pFileLocalData->unix_fd);
++#else
+             UnixFd = fcntl(pFileLocalData->unix_fd, F_DUPFD_CLOEXEC, 0); // dup, but with CLOEXEC
++#endif
+             if (-1 == UnixFd)
+             {
+                 ERROR( "Unable to duplicate the Unix file descriptor!\n" );
+diff --git a/src/coreclr/pal/src/misc/sysinfo.cpp b/src/coreclr/pal/src/misc/sysinfo.cpp
+index 719051aca..33ad2a2b5 100644
+--- a/src/coreclr/pal/src/misc/sysinfo.cpp
++++ b/src/coreclr/pal/src/misc/sysinfo.cpp
+@@ -19,6 +19,7 @@ Revision History:
+ 
+ --*/
+ 
++#include <minipal/ps5.h>
+ #include "pal/palinternal.h"
+ 
+ #include <sched.h>
+@@ -193,6 +194,10 @@ PAL_GetLogicalCpuCountFromOS()
+             nrcpus = PAL_GetTotalCpuCount();
+         }
+ #else // HAVE_SCHED_GETAFFINITY
++#if defined(TARGET_PS5)
++        nrcpus = __builtin_popcountll(minipal_ps5_affinity_mask());
++        if (nrcpus < 1)
++#endif
+         nrcpus = PAL_GetTotalCpuCount();
+ #endif // HAVE_SCHED_GETAFFINITY
+     }
+diff --git a/src/coreclr/pal/src/thread/process.cpp b/src/coreclr/pal/src/thread/process.cpp
+index 250dcb9d1..b23423f03 100644
+--- a/src/coreclr/pal/src/thread/process.cpp
++++ b/src/coreclr/pal/src/thread/process.cpp
+@@ -1830,7 +1830,10 @@ GetProcessIdDisambiguationKey(DWORD processId, UINT64 *disambiguationKey)
+ 
+     *disambiguationKey = 0;
+ 
+-#if defined(__APPLE__) || defined(__FreeBSD__)
++#if defined(TARGET_PS5)
++    // The PS5 kinfo_proc layout differs from FreeBSD's and the key only disambiguates debugger IPC names.
++    return FALSE;
++#elif defined(__APPLE__) || defined(__FreeBSD__)
+ 
+     // On OS X, we return the process start time expressed in Unix time (the number of seconds
+     // since the start of the Unix epoch).
+diff --git a/src/coreclr/vm/amd64/asmhelpers.S b/src/coreclr/vm/amd64/asmhelpers.S
+index fb90ce2b1..b2f110dc5 100644
+--- a/src/coreclr/vm/amd64/asmhelpers.S
++++ b/src/coreclr/vm/amd64/asmhelpers.S
+@@ -296,7 +296,7 @@ LEAF_END GetThreadVarsAddress, _TEXT
+ #ifndef TARGET_APPLE
+ # EXTERN_C void* GetTlsIndexObjectDescOffset();
+ 
+-#ifndef TARGET_ANDROID
++#if !defined(TARGET_ANDROID) && !defined(FEATURE_EMULATED_TLS)
+ 
+ # <NOTE>
+ # Helper to calculate the offset of native thread local variable `t_ThreadStatics`. The offset has to be found at runtime
+diff --git a/src/coreclr/vm/peimagelayout.cpp b/src/coreclr/vm/peimagelayout.cpp
+index e0f911d92..3c992bf87 100644
+--- a/src/coreclr/vm/peimagelayout.cpp
++++ b/src/coreclr/vm/peimagelayout.cpp
+@@ -831,11 +831,20 @@ void* FlatImageLayout::LoadImageByCopyingParts(SIZE_T* m_imageParts) const
+ 
+     DWORD allocationType = MEM_RESERVE | MEM_COMMIT;
+     DWORD initialProtection = PAGE_READWRITE;
++#if defined(TARGET_PS5)
++    // ReadyToRun code compiled for another OS is never run here (ReadyToRunInfo ignores it), so such images
++    // are copied without execute permission. The PS5 kernel intermittently refuses RW -> RX mprotect calls
++    // on these copies (EPERM), which made assembly loads fail at random.
++    const bool keepNonExecutable = IsForeignOsReadyToRunMachine(VAL16(FindNTHeaders()->FileHeader.Machine));
++#else
++    const bool keepNonExecutable = false;
++#endif
+ #ifdef HOST_UNIX
+     // Tell PAL to use the executable memory allocator to satisfy this request for virtual memory.
+     // This is required on MacOS and otherwise will allow us to place native R2R code close to the
+     // coreclr library and thus improve performance by avoiding jump stubs in managed code.
+-    allocationType |= MEM_RESERVE_EXECUTABLE;
++    if (!keepNonExecutable)
++        allocationType |= MEM_RESERVE_EXECUTABLE;
+ #endif
+ #if defined(HOST_OSX) && defined(HOST_ARM64)
+     // On Apple Silicon, allocating the image region as plain PAGE_READWRITE and then promoting
+@@ -941,7 +950,7 @@ void* FlatImageLayout::LoadImageByCopyingParts(SIZE_T* m_imageParts) const
+     for (section = sectionStart; section < sectionEnd; section++)
+     {
+         // Add appropriate page protection.
+-        DWORD newProtection = section->Characteristics & IMAGE_SCN_MEM_EXECUTE ?
++        DWORD newProtection = (section->Characteristics & IMAGE_SCN_MEM_EXECUTE) && !keepNonExecutable ?
+             PAGE_EXECUTE_READ :
+             section->Characteristics & IMAGE_SCN_MEM_WRITE ?
+             PAGE_READWRITE :
+diff --git a/src/coreclr/vm/readytoruninfo.cpp b/src/coreclr/vm/readytoruninfo.cpp
+index dee2504a6..ec260d498 100644
+--- a/src/coreclr/vm/readytoruninfo.cpp
++++ b/src/coreclr/vm/readytoruninfo.cpp
+@@ -605,6 +605,14 @@ PTR_ReadyToRunInfo ReadyToRunInfo::Initialize(Module * pModule, AllocMemTracker
+ 
+     if (!pLayout->IsNativeMachineFormat())
+     {
++#if defined(TARGET_PS5)
++        // ReadyToRun code compiled for another OS on the same CPU: run the image as IL (JIT) instead.
++        if (IsForeignOsReadyToRunMachine(pLayout->GetMachine()))
++        {
++            DoLog("Ready to Run disabled - image compiled for another operating system");
++            return NULL;
++        }
++#endif
+         // For CoreCLR, be strict about disallowing machine mismatches.
+         COMPlusThrowHR(COR_E_BADIMAGEFORMAT);
+     }
+diff --git a/src/coreclr/vm/threadstatics.cpp b/src/coreclr/vm/threadstatics.cpp
+index de54c2c0e..9197baf0e 100644
+--- a/src/coreclr/vm/threadstatics.cpp
++++ b/src/coreclr/vm/threadstatics.cpp
+@@ -1063,8 +1063,8 @@ bool CanJITOptimizeTLSAccess()
+     // Optimization is disabled for linux musl arm64
+ #elif defined(TARGET_FREEBSD) && defined(TARGET_ARM64)
+     // Optimization is disabled for FreeBSD/arm64
+-#elif defined(TARGET_ANDROID)
+-    // Optimation is disabled for Android until emulated TLS is supported.
++#elif defined(TARGET_ANDROID) || defined(FEATURE_EMULATED_TLS)
++    // Optimation is disabled for Android (and other emulated-TLS targets such as PS5) until emulated TLS is supported.
+ #elif !defined(TARGET_APPLE) && defined(TARGET_UNIX) && defined(TARGET_ARM64)
+     bool tlsResolverValid = IsValidTLSResolver();
+     if (tlsResolverValid)
+@@ -1167,7 +1167,7 @@ static void* GetThreadVarsSectionAddress()
+ 
+ // Linux
+ 
+-#ifdef TARGET_AMD64
++#if defined(TARGET_AMD64) && !defined(FEATURE_EMULATED_TLS)
+ 
+ extern "C" void* GetTlsIndexObjectDescOffset();
+ 
+@@ -1213,7 +1213,7 @@ extern "C" size_t GetThreadStaticsVariableOffset();
+ void GetThreadLocalStaticBlocksInfo(CORINFO_THREAD_STATIC_BLOCKS_INFO* pInfo)
+ {
+ 
+-#if !defined(TARGET_ANDROID)
++#if !defined(TARGET_ANDROID) && !defined(FEATURE_EMULATED_TLS)
+     STANDARD_VM_CONTRACT;
+     size_t threadStaticBaseOffset = 0;
+ 
+@@ -1249,7 +1249,7 @@ void GetThreadLocalStaticBlocksInfo(CORINFO_THREAD_STATIC_BLOCKS_INFO* pInfo)
+     pInfo->offsetOfMaxThreadStaticBlocks = (uint32_t)(threadStaticBaseOffset + offsetof(ThreadLocalData, cNonCollectibleTlsData));
+     pInfo->offsetOfThreadStaticBlocks = (uint32_t)(threadStaticBaseOffset + offsetof(ThreadLocalData, pNonCollectibleTlsArrayData));
+     pInfo->offsetOfBaseOfThreadLocalData = (uint32_t)threadStaticBaseOffset;
+-#endif // !TARGET_ANDROID
++#endif // !TARGET_ANDROID && !FEATURE_EMULATED_TLS
+ }
+ #endif // !DACCESS_COMPILE
+ 
+diff --git a/src/native/libs/CMakeLists.txt b/src/native/libs/CMakeLists.txt
+index cf8b2b47f..2818d5ab3 100644
+--- a/src/native/libs/CMakeLists.txt
++++ b/src/native/libs/CMakeLists.txt
+@@ -115,7 +115,7 @@ add_subdirectory(System.IO.Compression.Native)
+ if (CLR_CMAKE_TARGET_UNIX OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
+     include(configure.cmake)
+ 
+-    if (NOT CLR_CMAKE_TARGET_BROWSER AND NOT CLR_CMAKE_TARGET_WASI AND NOT CLR_CMAKE_TARGET_IOS AND NOT CLR_CMAKE_TARGET_TVOS)
++    if (NOT CLR_CMAKE_TARGET_BROWSER AND NOT CLR_CMAKE_TARGET_WASI AND NOT CLR_CMAKE_TARGET_IOS AND NOT CLR_CMAKE_TARGET_TVOS AND NOT CLR_CMAKE_TARGET_PS5)
+         add_subdirectory(System.IO.Ports.Native)
+     endif ()
+ 
+@@ -160,6 +160,8 @@ if (CLR_CMAKE_TARGET_UNIX OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
+         add_subdirectory(System.Security.Cryptography.Native.Android)
+     elseif (FORCE_ANDROID_OPENSSL)
+         add_subdirectory(System.Security.Cryptography.Native)
++    elseif (CLR_CMAKE_TARGET_PS5)
++        # PS5: no GSSAPI and no OpenSSL in the payload SDK. HTTP only for now.
+     else ()
+         add_subdirectory(System.Net.Security.Native)
+         add_subdirectory(System.Security.Cryptography.Native)
+diff --git a/src/native/libs/System.Globalization.Native/CMakeLists.txt b/src/native/libs/System.Globalization.Native/CMakeLists.txt
+index 428ed9bf1..855c395a1 100644
+--- a/src/native/libs/System.Globalization.Native/CMakeLists.txt
++++ b/src/native/libs/System.Globalization.Native/CMakeLists.txt
+@@ -23,7 +23,7 @@ if(CLR_CMAKE_TARGET_UNIX OR CLR_CMAKE_TARGET_WASI)
+     add_compile_options(-Wno-unknown-warning-option)
+ 
+     # The mobile configurations in particular bring their own ICU, so skip
+-    if (NOT CLR_CMAKE_TARGET_ANDROID AND NOT CLR_CMAKE_TARGET_MACCATALYST AND NOT CLR_CMAKE_TARGET_IOS AND NOT CLR_CMAKE_TARGET_TVOS AND NOT DEFINED CMAKE_ICU_DIR AND NOT CLR_CMAKE_TARGET_BROWSER)
++    if (NOT CLR_CMAKE_TARGET_ANDROID AND NOT CLR_CMAKE_TARGET_MACCATALYST AND NOT CLR_CMAKE_TARGET_IOS AND NOT CLR_CMAKE_TARGET_TVOS AND NOT DEFINED CMAKE_ICU_DIR AND NOT CLR_CMAKE_TARGET_BROWSER AND NOT CLR_CMAKE_TARGET_PS5)
+         if (CLR_CMAKE_TARGET_OSX)
+             execute_process(COMMAND  brew --prefix OUTPUT_VARIABLE brew_prefix OUTPUT_STRIP_TRAILING_WHITESPACE)
+             set(ICU_HOMEBREW_INC_PATH "${brew_prefix}/opt/icu4c/include")
+@@ -53,6 +53,10 @@ if(CLR_CMAKE_TARGET_UNIX OR CLR_CMAKE_TARGET_WASI)
+         endif()
+ 
+         include_directories(${UCURR_H})
++    elseif (CLR_CMAKE_TARGET_PS5)
++        # PS5: ICU headers only (copied from the build host); ICU itself is loaded at run time if present.
++        # Apps are expected to run with InvariantGlobalization.
++        include_directories(SYSTEM $ENV{PS5_ICU_INCLUDE})
+     endif()
+ endif()
+ 
+diff --git a/src/native/libs/System.Native/pal_io.c b/src/native/libs/System.Native/pal_io.c
+index 75539069a..dff3592ac 100644
+--- a/src/native/libs/System.Native/pal_io.c
++++ b/src/native/libs/System.Native/pal_io.c
+@@ -351,7 +351,7 @@ int32_t SystemNative_Close(intptr_t fd)
+ intptr_t SystemNative_Dup(intptr_t oldfd)
+ {
+     int result;
+-#if HAVE_F_DUPFD_CLOEXEC
++#if HAVE_F_DUPFD_CLOEXEC && !defined(TARGET_PS5) // PS5: F_DUPFD_CLOEXEC -> EOPNOTSUPP
+     while ((result = fcntl(ToFileDescriptor(oldfd), F_DUPFD_CLOEXEC, 0)) < 0 && errno == EINTR);
+ #elif HAVE_F_DUPFD
+     while ((result = fcntl(ToFileDescriptor(oldfd), F_DUPFD, 0)) < 0 && errno == EINTR);
+@@ -1696,7 +1696,9 @@ static uint32_t MapFileSystemNameToEnum(const char* fileSystemName)
+     else if (strcmp(fileSystemName, "udev") == 0) result = 0x01021994;
+     else if (strcmp(fileSystemName, "zfs") == 0) result = 0x2FC12FC1;
+ 
++#if !defined(TARGET_PS5) // PS5 file systems (e.g. pfs) are not in this table; "unknown" (0) is a valid answer there.
+     assert(result != 0);
++#endif
+     return result;
+ }
+ #endif
+diff --git a/src/native/libs/System.Native/pal_networkstatistics.c b/src/native/libs/System.Native/pal_networkstatistics.c
+index 27d3220e1..1898b7b99 100644
+--- a/src/native/libs/System.Native/pal_networkstatistics.c
++++ b/src/native/libs/System.Native/pal_networkstatistics.c
+@@ -409,7 +409,8 @@ int32_t SystemNative_GetActiveTcpConnectionInfos(NativeTcpConnectionInformation*
+         NativeTcpConnectionInformation* ntci = &infos[connectionIndex];
+         struct xtcpcb* head_xtcpb = (struct xtcpcb*)xHeadPtr;
+ 
+-#ifdef __FreeBSD__
++// PS5: FreeBSD 11 layout (xt_inp is a struct inpcb), same as the non-FreeBSD branch.
++#if defined(__FreeBSD__) && !defined(TARGET_PS5)
+         struct xinpcb* in_pcb =  &head_xtcpb->xt_inp;
+         if ((in_pcb->inp_vflag & INP_IPV6) == INP_IPV6)
+         {
+@@ -525,7 +526,7 @@ int32_t SystemNative_GetActiveUdpListeners(IPEndPointInfo* infos, int32_t* infoC
+         // We also exclude sockets where remote info exist e.g. connect() was called to get
+         // behavior similar to TCP.
+ 
+-#if defined(__FreeBSD__)
++#if defined(__FreeBSD__) && !defined(TARGET_PS5)
+         if (head_xinpcb->inp_inc.inc_ie.ie_lport == 0 || head_xinpcb->inp_inc.inc_ie.ie_fport != 0)
+         {
+             continue;
+diff --git a/src/native/minipal/getexepath.h b/src/native/minipal/getexepath.h
+index c06428124..aa273e390 100644
+--- a/src/native/minipal/getexepath.h
++++ b/src/native/minipal/getexepath.h
+@@ -47,6 +47,10 @@ static inline char* minipal_getexepath(void)
+     }
+ 
+     return realpath(pathBuf, NULL);
++#elif defined(__PROSPERO__)
++    // PS5 payloads have no executable path (kern.proc.pathname fails); the host provides one.
++    const char* path = getenv("DOTNET_PS5_EXE_PATH");
++    return strdup(path != NULL ? path : "/data/dotnet/ps5host.elf");
+ #elif defined(__FreeBSD__)
+     static const int name[] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
+     char path[PATH_MAX];
+diff --git a/src/native/minipal/ps5.h b/src/native/minipal/ps5.h
+new file mode 100644
+index 000000000..dcb10a517
+--- /dev/null
++++ b/src/native/minipal/ps5.h
+@@ -0,0 +1,51 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++// PS5 (ps5-payload-sdk) helpers shared by the PAL, the GC and the libraries.
++#ifndef HAVE_MINIPAL_PS5_H
++#define HAVE_MINIPAL_PS5_H
++
++#if defined(__PROSPERO__)
++#include <stdint.h>
++#include <sys/types.h>
++#include <sys/param.h>
++#include <sys/cpuset.h>
++
++// The PS5 kernel rejects the SDK's 32-byte cpuset_t (ERANGE) but accepts an 8-byte set. Payloads run on a
++// subset of the 16 CPUs (e.g. 0xea00), so sysconf(_SC_NPROCESSORS_ONLN) overstates what we may use.
++static inline uint64_t minipal_ps5_affinity_mask(void)
++{
++    uint64_t mask = 0;
++    if (cpuset_getaffinity(CPU_LEVEL_WHICH, CPU_WHICH_PID, -1, sizeof(mask), (cpuset_t*)&mask) != 0)
++        return 0;
++    return mask;
++}
++
++#include <stdlib.h>
++
++// hw.physmem / _SC_PHYS_PAGES read 0 in a payload, and payloads share the ~8 GiB flexible pool with the
++// system (about 4-6 GiB usable). The host sets DOTNET_PS5_MEMORY_MB; this is what the GC sees as "physical memory".
++#define MINIPAL_PS5_DEFAULT_MEMORY_MB 4096
++static inline uint64_t minipal_ps5_physical_memory(void)
++{
++    const char* value = getenv("DOTNET_PS5_MEMORY_MB");
++    unsigned long long mb = value != NULL ? strtoull(value, NULL, 10) : 0;
++    if (mb == 0)
++        mb = MINIPAL_PS5_DEFAULT_MEMORY_MB;
++    return (uint64_t)mb * 1024 * 1024;
++}
++
++#include <fcntl.h>
++#include <unistd.h>
++
++// The PS5 kernel rejects fcntl(F_DUPFD_CLOEXEC) with EOPNOTSUPP; plain dup + FD_CLOEXEC works.
++static inline int minipal_ps5_dup_cloexec(int fd)
++{
++    int result = dup(fd);
++    if (result != -1)
++        fcntl(result, F_SETFD, FD_CLOEXEC);
++    return result;
++}
++#endif // __PROSPERO__
++
++#endif // HAVE_MINIPAL_PS5_H
+diff --git a/src/native/minipal/thread.h b/src/native/minipal/thread.h
+index b5532c315..5a74aaeba 100644
+--- a/src/native/minipal/thread.h
++++ b/src/native/minipal/thread.h
+@@ -132,6 +132,10 @@ static inline int minipal_set_thread_name(pthread_t thread, const char* name)
+     return pthread_setname_np(threadName);
+ #elif defined(__HAIKU__)
+     return rename_thread(get_pthread_thread_id(thread), threadName);
++#elif defined(__PROSPERO__)
++    // PS5 (FreeBSD 11 libc): only the older void pthread_set_name_np exists.
++    pthread_set_name_np(thread, threadName);
++    return 0;
+ #else
+     return pthread_setname_np(thread, threadName);
+ #endif

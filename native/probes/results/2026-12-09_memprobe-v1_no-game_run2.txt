@@ -1,0 +1,10 @@
+memprobe v1
+pools[start]: direct total=0 MiB, largest free direct block=0 MiB (ret=0x8002000c), flexible avail=8158 MiB
+plain mmap ceiling (PROT_NONE, untouched): 2112 MiB
+pools[after bisect]: direct total=0 MiB, largest free direct block=0 MiB (ret=0x8002000c), flexible avail=8158 MiB
+direct RW alloc+map+touch: 0 MiB in 0 chunks (cap 10240 MiB) stop: alloc=0x80020023 map=0x0
+direct memory readback: PASS
+pools[direct memory held]: direct total=0 MiB, largest free direct block=0 MiB (ret=0x8002000c), flexible avail=8158 MiB
+plain mmap ceiling while direct memory held: 2112 MiB
+pools[after release]: direct total=0 MiB, largest free direct block=0 MiB (ret=0x8002000c), flexible avail=8158 MiB
+END

@@ -1,0 +1,7 @@
+stackprobe
+main           get_np=0 getstack=0 addr=0x7eedfc000 size=0x200000 (2048 KiB) guard=0x4000 top=0x7eeffc000 local=0x7eeffbcd7 local-addr=2047 KiB top-local=0 KiB inside=yes
+thread-default default attr stacksize=64 KiB
+thread-default get_np=0 getstack=0 addr=0x7eede8000 size=0x10000 (64 KiB) guard=0x4000 top=0x7eedf8000 local=0x7eedf7f87 local-addr=63 KiB top-local=0 KiB inside=yes
+thread-256K    get_np=0 getstack=0 addr=0x7eeda4000 size=0x40000 (256 KiB) guard=0x4000 top=0x7eede4000 local=0x7eede3f87 local-addr=255 KiB top-local=0 KiB inside=yes
+thread-1.5M    get_np=0 getstack=0 addr=0x7eec20000 size=0x180000 (1536 KiB) guard=0x4000 top=0x7eeda0000 local=0x7eed9ff87 local-addr=1535 KiB top-local=0 KiB inside=yes
+thread-8M      get_np=0 getstack=0 addr=0x7ee41c000 size=0x800000 (8192 KiB) guard=0x4000 top=0x7eec1c000 local=0x7eec1bf87 local-addr=8191 KiB top-local=0 KiB inside=yes

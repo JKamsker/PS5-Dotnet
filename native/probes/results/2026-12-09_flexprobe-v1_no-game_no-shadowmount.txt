@@ -1,0 +1,8 @@
+flexprobe v1, step 256 MiB, cap 4096 MiB, pages touched
+flex_avail at start=8158 MiB
+affinity: pid ret=-1 errno=34 cpus=-1 mask=0x0000 | thread ret=34 cpus=-1 | sysconf=16
+raw mmap(MAP_ANON)            4096 MiB (hit cap)  stop=0x0  addrs 200074000..2f0074000  flex_avail while held=8158 MiB
+malloc                        4096 MiB (hit cap)  stop=0x0  addrs 880050020..980080020  flex_avail while held=8158 MiB
+sceKernelMapFlexibleMemory    4096 MiB (hit cap)  stop=0x0  addrs 200074000..2f0074000  flex_avail while held=8158 MiB
+flex_avail at end=8158 MiB
+END

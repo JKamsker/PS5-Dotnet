@@ -1,0 +1,69 @@
+capprobe v2 (ps5-payload-sdk v0.45)
+signals.sigaltstack                PASS  errno=0
+signals.sigaction(SEGV/BUS/ILL)    PASS  
+-- identity --
+pid=674 uid=1 fw=0x13600007 authid=0x480000001000000e
+caps=00000000701c004000ff0000000000c0
+cwd=/ pagesize=16384 ncpu_onln=16
+hw.physmem=0 MiB hw.usermem=0 MiB directmem=12578 MiB flexible_avail=8098 MiB
+rlimit.STACK cur=2097152 max=2097152
+rlimit.DATA cur=34359738368 max=34359738368
+rlimit.AS cur=9223372036854775807 max=9223372036854775807
+rlimit.NOFILE cur=13952 max=13952
+rlimit.MEMLOCK cur=9223372036854775807 max=9223372036854775807
+sys.cpuset_getaffinity             FAIL  cpus=-1
+sys.kern.proc.pathname             FAIL   errno=2
+environ entries=0
+-- executable memory (as launched) --
+jit.mmap(RWX)                      PASS  ret=42,1337
+jit.mmap(RW)->mprotect(RX)         PASS  ret=42 (W^X toggle style)
+jit.mmap(RW)->mprotect(RWX)        PASS  ret=42,1337
+jit.shm_double_map                 PASS  ret=42,1337
+jit.sceKernelJit(shared+alias)     PASS  ret=42,1337
+jit.direct_memory_double_map       FAIL  MapDirectMemory rw=0x0 rx=0x80020016
+-- address space --
+va.max_single_PROT_NONE_reserve    1216 MiB
+va.max_single_RW_untouched_mmap    1216 MiB
+va.total_512MiB_PROT_NONE_reserves 2 (= 1024 MiB) stop_errno=12 range=200084000..220084000
+va.sceKernelReserveVirtualRange(16G) PASS  ret=0x0 addr=200090000
+va.sceKernelReserveVirtualRange(4G) PASS  ret=0x0 addr=200090000
+-- memory --
+mem.reserve(PROT_NONE 256G)        FAIL  errno=12 Cannot allocate memory
+mem.reserve(PROT_NONE 64G)         FAIL  errno=12 Cannot allocate memory
+mem.reserve(PROT_NONE 16G)         FAIL  errno=12 Cannot allocate memory
+mem.reserve(PROT_NONE 4G)          FAIL  errno=12 Cannot allocate memory
+mem.reserve(PROT_NONE 1G)          PASS  commit=ok touch_sig=0 madvise=0
+mem.touch_1GiB                     PASS  touched=1024 MiB
+mem.mmap(MAP_FIXED hint)           FAIL  addr=ffffffffffffffff errno=22
+-- threads / TLS / signals --
+thread.create+join(8)              PASS  created=8
+thread.thread_local isolation      PASS  ok=8 main=7
+thread.pthread_attr_get_np         PASS  stack=7eedfc000 size=2048 KiB
+signals.pthread_kill(activation)   PASS  signo=65 sent=5 hits=5
+signals.SEGV ctx edit (skip insn)  FAIL  jr=3 rax=0x0 hits=4 handler_rip=6 insn=200002c52 rsp=0
+signals.SEGV ctx redirect (NRE)    FAIL  jr=3(2=ok,3=edits ignored) hits=4 addr=0
+-- exceptions / unwind / modules --
+cxx.throw/catch(20 frames)         PASS  
+dl_iterate_phdr                    FAIL  linked=no(SDK lacks it) modules=0 with_eh_frame_hdr=0
+dladdr(self)                       PASS  fname=payload.elf base=200000000
+dlopen(system sprx)                PASS  ok
+-- files / time / entropy --
+fs.create/write/rename/stat/read/unlink PASS  dir_entries=5 errno=0
+fs.realpath                        PASS  /data/ps5dotnet
+time.monotonic+usleep(50ms)        PASS  elapsed=50ms realtime=1796843141
+entropy.arc4random+/dev/urandom    PASS  urandom_read=16
+-- sockets --
+socket.socketpair(AF_UNIX)         PASS  
+socket(AF_INET6)                   PASS  errno=0
+kqueue()                           PASS  errno=0
+pipe2(O_CLOEXEC|O_NONBLOCK)        PASS  
+-- executable memory (caps=ff..ff) --
+jit.mmap(RWX)                      PASS  ret=42,1337
+jit.mmap(RW)->mprotect(RX)         PASS  ret=42 (W^X toggle style)
+jit.mmap(RW)->mprotect(RWX)        PASS  ret=42,1337
+jit.shm_double_map                 PASS  ret=42,1337
+jit.sceKernelJit(shared+alias)     PASS  ret=42,1337
+jit.direct_memory_double_map       FAIL  MapDirectMemory rw=0x0 rx=0x80020016
+-- jailbreak escape hatch --
+jit.kernel_mprotect(RWX)           PASS  ret=42,1337
+END

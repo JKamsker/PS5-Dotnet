@@ -1,0 +1,30 @@
+ctxprobe v1
+-- ucontext layout --
+SDK: sizeof(ucontext_t)=880 off(uc_mcontext)=16 off(mc_rip)=176 off(mc_rsp)=200 off(mc_rax)=72
+handler: ctx=7eeffb330 siginfo=7eeffb830 handler_sp=7eeffad0f caller_sp~7eeffbb37
+  ctx+0x058 = 0x99aabbccddeeff00  RDX
+  ctx+0x078 = 0x1122334455667788  RAX
+  ctx+0x080 = 0x0badc0de0badc0de  RBX
+  ctx+0x088 = 0x00000007eeffbb60  stack-ish (RSP/RBP?)
+  ctx+0x0b8 = 0x00000007eeffbc80  stack-ish (RSP/RBP?)
+  ctx+0x0e0 = 0x0000000200000a61  RIP (fault insn)
+  ctx+0x0f8 = 0x00000007eeffbb20  stack-ish (RSP/RBP?)
+  ctx+0x490 = 0x00000007eeffb880  stack-ish (RSP/RBP?)
+  ctx+0x758 = 0x00000007eeffbac0  stack-ish (RSP/RBP?)
+  ctx+0x7c8 = 0x00000007eeffbb30  stack-ish (RSP/RBP?)
+  ctx+0x7d0 = 0x00000007eeffba40  stack-ish (RSP/RBP?)
+  ctx+0x7e0 = 0x00000007eeffbb60  stack-ish (RSP/RBP?)
+  raw+0x00: 0000000000000000 0000000000000000
+  raw+0x10: 0000000000000000 0000000000000000
+  raw+0x20: 0000000000000000 0000000000000000
+  raw+0x30: 0000000000000000 0000000000000000
+  raw+0x40: 0000000000000000 000000020007c0b0
+  raw+0x50: 0000000000000000 99aabbccddeeff00
+ctx.edit(rip_off=0xe0 rax_off=0x78)  PASS  jr=0 rax=0x5150 hits=1
+-- commit inside sceKernelReserveVirtualRange --
+reserve 16G: ret=0x0 base=200200000
+MAP_FIXED RW 256MiB chunks inside: 1024 MiB mapped (stop errno=12)
+touched 1024 MiB OK
+MAP_FIXED PROT_NONE 16G over reservation: FAIL errno=12
+plain mmap 4G PROT_NONE with hint 0x1000000000: FAIL addr=ffffffffffffffff errno=12
+END

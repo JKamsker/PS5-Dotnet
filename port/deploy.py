@@ -1,0 +1,204 @@
+"""Deploy the .NET runtime files and an app to the PS5, and run ps5host.
+
+Usage (from Git Bash: prefix with MSYS_NO_PATHCONV=1):
+  python port/deploy.py framework                 upload out/dotnet/shared -> /data/dotnet/shared (skips same-size files)
+  python port/deploy.py aspnetcore                upload out/dotnet/aspnetcore -> /data/dotnet/aspnetcore
+  python port/deploy.py app <dir> <name>          upload an app folder -> /data/dotnet/apps/<name> (always all files)
+  python port/deploy.py conf <name> [k=v ...]     write /data/dotnet/ps5host.conf for app <name>
+                                                  (aspnetcore=1 adds the ASP.NET Core framework folder)
+  python port/deploy.py ls <remote dir>            list a folder on the console
+  python port/deploy.py run [seconds]             send out/ps5host.elf to elfldr :9021 and stream the log
+  python port/deploy.py kill [pid]                stop ps5host via the Payload Manager (default: pid of the last run)
+
+Uploads go through the Web File Manager payload (:8888, client in wfm.py), which it loads via Payload Manager and
+stops again. PS5_HOST overrides the console address (default 10.0.0.148).
+"""
+import json
+import os
+import socket
+import sys
+import time
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+from wfm import Wfm  # noqa: E402
+
+HOST = os.environ.get("PS5_HOST", "10.0.0.148")
+WFM = Wfm(HOST)
+WFM_ELF = "/data/pldmgr/payloads/ps5-web-file-manager/ps5-web-file-manager_v1.12.elf"
+REMOTE_ROOT = "/data/dotnet"
+LOG_PORT = 5100
+FORCE = os.environ.get("DEPLOY_FORCE") == "1"  # re-upload files even if the size matches
+PID_FILE = os.path.join(ROOT, "out", "ps5host.pid")
+PID_PREFIX = "ps5host: start pid="
+
+
+def pldmgr_load(path):
+    req = urllib.request.Request(f"http://{HOST}:8084/loadpayload:{path}", data=b"", method="POST",
+                                 headers={"X-PLDMGR-Request": "1"})
+    return urllib.request.urlopen(req, timeout=20).read().decode(errors="replace")
+
+
+def wfm_up():
+    try:
+        WFM.list("/data")
+        return True
+    except Exception:
+        return False
+
+
+def wfm_start():
+    if wfm_up():
+        return
+    pldmgr_load(WFM_ELF)
+    for _ in range(30):
+        time.sleep(1)
+        if wfm_up():
+            return
+    raise SystemExit("Web File Manager did not come up")
+
+
+def wfm_stop():
+    try:
+        urllib.request.urlopen(urllib.request.Request(f"http://{HOST}:8888/api/exit", data=b"", method="POST"),
+                               timeout=10).read()
+    except Exception:
+        pass
+
+
+def remote_listing(path):
+    try:
+        entries = WFM.list(path)
+    except Exception:
+        return None
+    result = {}
+    for e in entries or []:
+        if isinstance(e, dict) and "name" in e:
+            result[e["name"]] = e.get("size", -1)
+    return result
+
+
+def ensure_dir(path):
+    parent, name = path.rstrip("/").rsplit("/", 1)
+    if remote_listing(path) is None:
+        if parent and remote_listing(parent) is None:
+            ensure_dir(parent)
+        WFM.mkdir(parent or "/", name)
+
+
+def upload_dir(local_dir, remote_dir, force=False):
+    ensure_dir(remote_dir)
+    existing = remote_listing(remote_dir) or {}
+    names = sorted(os.listdir(local_dir))
+    sent = 0
+    for n in names:
+        p = os.path.join(local_dir, n)
+        if os.path.isdir(p):
+            upload_dir(p, f"{remote_dir}/{n}", force)
+            continue
+        if not (force or FORCE) and existing.get(n) == os.path.getsize(p):
+            continue
+        WFM.put(p, remote_dir)
+        sent += 1
+    print(f"{remote_dir}: {sent} uploaded, {len(names) - sent} unchanged")
+
+
+def write_remote_text(remote_path, text):
+    tmp = os.path.join(ROOT, "out", os.path.basename(remote_path))
+    with open(tmp, "w", newline="\n") as f:
+        f.write(text)
+    WFM.put(tmp, remote_path.rsplit("/", 1)[0])
+    print(f"{tmp} -> {remote_path} ({len(text)}B)")
+
+
+def cmd_conf(name, *pairs):
+    framework = f"{REMOTE_ROOT}/shared"
+    if any(p == "aspnetcore=1" for p in pairs):
+        framework += f":{REMOTE_ROOT}/aspnetcore"
+        pairs = tuple(p for p in pairs if p != "aspnetcore=1")
+    lines = [f"app={REMOTE_ROOT}/apps/{name}/{name}.dll", f"framework={framework}",
+             f"log_listen={LOG_PORT}", "log_wait_s=20", f"log_file={REMOTE_ROOT}/logs/ps5host.log"]
+    lines += list(pairs)
+    write_remote_text(f"{REMOTE_ROOT}/ps5host.conf", "\n".join(lines) + "\n")
+
+
+def cmd_run(seconds="120"):
+    elf = open(os.path.join(ROOT, "out", "ps5host.elf"), "rb").read()
+    s = socket.create_connection((HOST, 9021), timeout=10)
+    s.sendall(elf)
+    s.close()
+    print(f"sent ps5host.elf ({len(elf)} bytes) to elfldr")
+    deadline = time.time() + 20
+    while True:
+        try:
+            log = socket.create_connection((HOST, LOG_PORT), timeout=5)
+            break
+        except OSError:
+            if time.time() > deadline:
+                raise SystemExit("ps5host did not open its log port")
+            time.sleep(0.3)
+    log.settimeout(float(seconds))
+    pending = ""
+    try:
+        while True:
+            chunk = log.recv(65536)
+            if not chunk:
+                break
+            text = chunk.decode(errors="replace")
+            if pending is not None:
+                pending += text
+                if PID_PREFIX in pending and "\n" in pending.split(PID_PREFIX, 1)[1]:
+                    pid = pending.split(PID_PREFIX, 1)[1].split()[0]
+                    with open(PID_FILE, "w") as f:
+                        f.write(pid)
+                    pending = None
+            sys.stdout.write(text)
+            sys.stdout.flush()
+    except socket.timeout:
+        print(f"\n[deploy] no more output after {seconds} s")
+    print("[deploy] log closed")
+
+
+def cmd_kill(pid=None):
+    if pid is None:
+        if not os.path.exists(PID_FILE):
+            raise SystemExit("no pid given and no out/ps5host.pid from a previous run")
+        pid = open(PID_FILE).read().strip()
+    req = urllib.request.Request(f"http://{HOST}:8084/process_kill?pid={int(pid)}", data=b"", method="POST",
+                                 headers={"X-PLDMGR-Request": "1"})
+    print(f"kill {pid}: {urllib.request.urlopen(req, timeout=20).read().decode(errors='replace')}")
+    if os.path.exists(PID_FILE):
+        os.remove(PID_FILE)
+
+
+def main(argv):
+    if not argv:
+        raise SystemExit(__doc__)
+    cmd, args = argv[0], argv[1:]
+    if cmd == "run":
+        return cmd_run(*args)
+    if cmd == "kill":
+        return cmd_kill(*args)
+    wfm_start()
+    try:
+        if cmd == "framework":
+            upload_dir(os.path.join(ROOT, "out", "dotnet", "shared"), f"{REMOTE_ROOT}/shared")
+        elif cmd == "ls":
+            for name, size in sorted((remote_listing(args[0]) or {}).items()):
+                print(f"{size:>12}  {name}")
+        elif cmd == "aspnetcore":
+            upload_dir(os.path.join(ROOT, "out", "dotnet", "aspnetcore"), f"{REMOTE_ROOT}/aspnetcore")
+        elif cmd == "app":
+            upload_dir(args[0], f"{REMOTE_ROOT}/apps/{args[1]}", force=True)  # small; same-size rebuilds are common
+        elif cmd == "conf":
+            cmd_conf(*args)
+        else:
+            raise SystemExit(__doc__)
+    finally:
+        wfm_stop()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
