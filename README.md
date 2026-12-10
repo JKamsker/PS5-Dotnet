@@ -1,69 +1,182 @@
-# PS5-Dotnet: .NET 10 (CoreCLR) on a jailbroken PS5
+<div align="center">
 
-Goal: run ordinary, framework-dependent .NET 10 apps (first a console app, then ASP.NET Core/Kestrel) on the
-PS5's own OS, not NativeAOT and not Linux. Console: CFI-1216A, FW 13.60, onionHEN + kstuff, Payload Manager.
+# PS5-Dotnet
 
-**Status (2026-12-10): working.** Console apps and ASP.NET Core apps run on the PS5 under CoreCLR with the JIT, on
-a Checked or a Release runtime. On Release the runtime is up 245 ms after launch and Kestrel listens after 1.3 s;
-Kestrel serves ~49 000 req/s on the console (loopback, p99 6 ms) and ~7 400 req/s to a PC over the LAN, where the
-network round trip is the limit. 157 of 159 conformance checks pass on the console: TLS/HTTPS (static OpenSSL), full
-globalization (static ICU), time zones, FileSystemWatcher, plugins loaded with `AssemblyLoadContext` and
-`AssemblyDependencyResolver` (unload, swap, Roslyn compiling C# on the console), dynamic code (`Expression.Compile`,
-`DynamicMethod`, `AssemblyBuilder`), MVC, Razor, Blazor Server, SignalR and WebSockets. Apps are updated by
-replacing only their own files. How to build and run it, the results, the list of runtime changes and the known gaps
-are in `port/README.md`.
+**.NET 10 on a jailbroken PlayStation 5: CoreCLR with the JIT, ASP.NET Core, ReadyToRun, plugins, Roslyn.**
 
-| File | What |
+![.NET 10.0.16](https://img.shields.io/badge/.NET-10.0.16-512BD4?logo=dotnet&logoColor=white)
+![Runtime: CoreCLR + JIT](https://img.shields.io/badge/runtime-CoreCLR%20%2B%20JIT-blue)
+![PS5 firmware 13.60](https://img.shields.io/badge/PS5%20firmware-13.60-003791?logo=playstation&logoColor=white)
+![Status: research](https://img.shields.io/badge/status-research-orange)
+
+</div>
+
+Ordinary `dotnet publish` output runs on the PS5's own operating system (FreeBSD-based). There is no Linux VM and no
+interpreter. The upstream `dotnet/runtime` is cross-compiled in its FreeBSD configuration with the
+[ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk), and the runtime, the JIT and the native libraries are
+linked into one static payload ELF, **`ps5host`**. That ELF loads your app's IL from the console's disk.
+
+```text
+$ curl http://ps5:5000/
+Hello from ASP.NET Core on .NET 10.0.16, running on a PS5 (FreeBSD 0.0-prototype r229358/releases/13.60 ...)
+```
+
+> [!WARNING]
+> This is a research project for **jailbroken consoles only**. It needs a kernel exploit plus a payload loader (elfldr
+> or Payload Manager). Nothing here contacts Sony or PSN, and the console needs no internet connection.
+
+## Contents
+
+- [What works](#what-works)
+- [Performance](#performance)
+- [Ways to publish](#ways-to-publish)
+- [Quick start](#quick-start)
+- [How it works](#how-it-works)
+- [Repository layout](#repository-layout)
+- [Known limitations](#known-limitations)
+- [Documentation](#documentation)
+
+## What works
+
+[`samples/conformance`](samples/conformance) runs 160 checks on the console, from crypto to Blazor. All pass
+except the active-TCP-listener list, which the kernel does not provide.
+
+| Area | Status |
 |---|---|
-| `README.md` | This brief: the facts and decisions the port rests on |
-| `ps5-dotnet-viability.md` | Evidence: every probe result, with numbers |
-| `ps5-dotnet10-aspnetcore-plan.md` | The original plan (milestones M0–M7). Partly superseded by this brief |
-| `native/build-env/` | Docker build image: ps5-payload-sdk v0.45 (sha-pinned) |
-| `native/probes/` | Capability probes (C++ payloads) and their raw results |
-| `port/` | The CoreCLR port itself (see `port/README.md`) |
-| `samples/hello`, `samples/web`, `samples/webprobe` | Console test app, ASP.NET Core demo, step-by-step ASP.NET probe |
-| `samples/conformance` | 159 checks run on the console: platform (crypto, TLS, ICU, time zones, IO, FSW, MMF, sockets, IPC, interop...), plugins, dynamic code, ASP.NET Core (MVC, Razor, Blazor, SignalR, WebSockets), stress, perf |
-| `samples/plugins` | Plugin contract, sample plugins (NuGet dependency, satellite resources, v1/v2, Roslyn) for the conformance plugin checks |
-| `tools/loadtest` | Closed-loop HTTP load generator with latency percentiles |
+| Core runtime | ✅ JIT, GC, threads, async, exceptions; hardware faults become `NullReferenceException` |
+| ASP.NET Core | ✅ Kestrel, minimal APIs, MVC, Razor Pages and views, Blazor (SSR + Server), SignalR, WebSockets, SSE, HTTP/2 |
+| Plugins | ✅ `AssemblyLoadContext` + `AssemblyDependencyResolver`, collectible unload, v1 → v2 swap, `LoadFromStream` |
+| Dynamic code | ✅ Roslyn compiling C# on the console, `Expression.Compile`, `DynamicMethod`, `AssemblyBuilder`, `dynamic` |
+| Crypto / TLS | ✅ HTTPS, `SslStream` with TLS 1.3, RSA/ECDsa/AES (static OpenSSL 3.5) |
+| Globalization | ✅ ICU cultures, collation, IDN (static ICU 77); IANA time zones |
+| IO and IPC | ✅ Files, `FileSystemWatcher` (polling emulation), memory-mapped files, sockets, pipes, named `Mutex` |
+| ReadyToRun | ✅ Framework, ASP.NET Core and apps precompiled for the PS5; Kestrel up in about 0.5 s |
+| NativeAOT | 🚧 In progress, as an additional way to publish (see below) |
+| Not available | ❌ Starting child processes, Kerberos/Negotiate, serial ports, the active-TCP-listener list |
 
-## Decisions
+## Performance
 
-1. **CoreCLR with the real JIT.** No Mono interpreter, no NativeAOT. JIT works in a plain payload.
-2. **Run as a payload first** (elfldr / Payload Manager), not as a native title. ASP.NET Core fits in the payload
-   memory budget. A title host (12 GiB of direct memory) is a later option for big-memory workloads. It needs the
-   GC on direct memory and a different sandbox (see below).
-3. **Build:** upstream `dotnet/runtime` release/10.0 in its **FreeBSD** configuration, cross-compiled with the
-   SDK's compiler (`x86_64-sie-ps5` target, SDK sysroot = FreeBSD 11.4 headers + PS5 libc).
-4. **One static ELF:** coreclr, clrjit, System.Native and the host linked into a single payload (singlefilehost
-   model). No dependency on the SDK's `.so` loader at first.
-5. **Managed side unchanged:** IL from an ordinary `dotnet publish` on the PC. `System.Private.CoreLib` and the
-   framework are built from the same runtime commit for `freebsd-x64`.
+Release runtime on the console, which gives payloads 5 CPU cores. Full results are in
+[`port/README.md`](port/README.md#results).
 
-## Platform facts the port must handle (measured on the console)
+| | JIT only | With ReadyToRun |
+|---|---:|---:|
+| Launch → runtime initialized | 245 ms | 234 ms |
+| Launch → Kestrel listening | 1.3 s | **0.54 s** |
+| First request from the LAN (cold) | 0.76 s | **0.24 s** |
+| Kestrel `/json`, load test on the console itself | 49 000 req/s | **60 000 req/s** (p99 4.8 ms) |
+| Kestrel over the LAN, 32 connections | ~7 300 req/s | ~7 300 req/s (round-trip bound) |
 
-| Area | Fact | Port consequence |
-|---|---|---|
-| JIT | RWX `mmap`, `mprotect`, `shm_open(SHM_ANON)` double mapping all work, no extra privileges | W^X double mapping unchanged |
-| Signals | `ucontext` = FreeBSD layout **+0x30 bytes** (RIP 0xE0, RAX 0x78); edits at the right offsets take effect | PAL `MCREG_*` macros for PS5; map the FPU/XSAVE fields too |
-| Signals | `SIGRTMIN` (65) via `pthread_kill` is delivered; `sigaltstack` works | Activation injection OK |
-| Unwind | SDK has no `dl_iterate_phdr` | Shim using the ELF's own program headers |
-| Memory | Payloads share the system flexible pool (~8 GiB) with the OS; ~4–6 GiB usable. **ShadowMount+ leaks** (4.4 GiB after days; restart it). With a game running, less. No direct memory for payloads | Cap the GC (`GCHeapHardLimit`, `GCRegionRange`); GC default reserve of 256 GiB fails |
-| Memory | Page size 16 KiB; `hw.physmem` sysctl returns 0 | Physical memory from config/limit |
-| CPUs | `sysconf` = 16, but payloads may only run on **5 CPUs** (mask `0xea00`, per PS5LM); `cpuset_getaffinity` → `ERANGE` with the SDK's `cpuset_t` | Fix the cpuset size; `ProcessorCount` = real mask |
-| Process | `kern.proc.pathname` and `KERN_PROC_PID` fail; `environ` empty; stdin may be closed; `exit` from `main` lingers, `_exit` works | Host passes paths/env, reopens fds 0–2, exits with `_exit` |
-| Threads | Default pthread stack is **64 KiB** (main thread 2 MiB); bounds via `pthread_attr_get_np` are correct | Runtime default stack 1.5 MiB |
-| Files | `F_DUPFD_CLOEXEC` → EOPNOTSUPP; no inotify; `futimens`/`utimensat`/`posix_fallocate`/`mkfifo` are broken stubs (garbage return, errno 0); `msync(MS_INVALIDATE)` → EBUSY | `dup` + `FD_CLOEXEC`; inotify emulated by polling; `futimes`; `msync` retried without `MS_INVALIDATE` |
-| IPC | AF_UNIX sockets bind on `/system_tmp` (tmpfs), not on `/data` (EOPNOTSUPP); no robust or process-shared pthread mutexes | Named pipes in `/system_tmp/dotnet-pipes` |
-| Process | `KERN_PROC_PROC` works, `KERN_PROC_ALL`/`PATHNAME`/`INC_THREAD` don't; kernel `kinfo_proc` is 1096 bytes (SDK 1088); no `net.inet.*.pcblist` | Process info via `KERN_PROC_PROC`/`KERN_PROC_PID`, stride from `ki_structsize` |
-| Environment | No `/tmp`, `/etc` (hosts, resolv.conf, localtime, ssl), `/usr/share/zoneinfo`, `HOME`, host name; `dlopen("libc…")` fails but `dlopen(NULL)` resolves libkernel exports | Host sets TMPDIR/HOME/TZDIR/TZ/LANG/SSL_CERT_FILE/ICU_DATA/HOSTNAME; data uploaded by `deploy.py data`; libc P/Invokes via `dlopen(NULL)` |
-| Files/net/time | `/data` FS ops, kqueue, TCP on LAN, IPv6/Unix sockets, monotonic clock, `/dev/urandom`: all OK | — |
-| Toolchain | `-femulated-tls` (thread_local → `__emutls`), `-fno-plt`, PS-family 2-byte `wchar_t`, FreeBSD 11.4 libc | Avoid newer-FreeBSD APIs or shim them |
-| Native title (later) | ~12 GiB direct + 448 MiB flexible; `mmap` fails in the sandbox; `exit()` → SIGSYS; some SDK stubs resolve to null (PS5LM `docs/CONSOLE.md`) | Separate host variant, if ever |
+## Ways to publish
 
-## Running things on the console
+| Mode | What runs on the console | Startup | Dynamic code and plugins | Status |
+|---|---|---|---|---|
+| **JIT** (default) | `ps5host` + IL framework + your IL | ~1.3 s to Kestrel | ✅ all | ✅ |
+| **ReadyToRun** | `ps5host` + precompiled framework + your precompiled app | ~0.5 s to Kestrel | ✅ all (the JIT stays available) | ✅ |
+| **NativeAOT** | one self-contained ELF per app | to be measured | ❌ no JIT: no plugins, no Roslyn | 🚧 |
 
-Build: `docker build -t ps5-dotnet-build native/build-env`. Launch our own ELF either way:
-- raw TCP to elfldr `10.0.0.148:9021` (allowed for our own complete ELFs only; never send anything to :9048), or
-- upload to `/data/pldmgr/payloads/ps5dotnet/` and `POST :8084/loadpayload:<path>` (header `X-PLDMGR-Request: 1`).
+JIT and ReadyToRun share one host and one framework install on the console, so updating an app means uploading
+only the app's own files. NativeAOT trades that for a single file with no JIT at run time.
 
-Wake/rest with PsPsPs5's `psp5 ps5 wake|rest`. Log every console change in `AI-Workspaces/PS5/README.md`.
+## Quick start
+
+<details>
+<summary><b>Prerequisites</b></summary>
+
+- A PS5 with a kernel exploit and a payload loader: elfldr (port 9021) or Payload Manager (port 8084). The PS5 Web
+  File Manager payload is used for uploads.
+- Docker (the build runs in a Linux container) and the .NET 10 SDK on the PC.
+- Python 3 for `port/deploy.py`. Set `PS5_HOST` to the console's IP address.
+
+</details>
+
+```bash
+# 1. Runtime source + PS5 patch
+git clone --depth 1 --branch v10.0.16 https://github.com/dotnet/runtime port/runtime
+git -C port/runtime -c core.autocrlf=false apply ../patches/dotnet-runtime-v10.0.16-ps5.patch
+
+# 2. Build in the container (details and timings: port/README.md)
+docker build -t ps5-dotnet-port port/build-env
+port/dock.sh build-clr.sh && port/dock.sh build-managed.sh && port/dock.sh stage.sh && port/dock.sh stage-data.sh
+port/dock.sh crossgen.sh                      # optional: ReadyToRun framework
+
+# 3. Deploy the runtime once, then any app
+export PS5_HOST=192.168.1.50
+python port/deploy.py framework && python port/deploy.py aspnetcore && python port/deploy.py data
+dotnet publish samples/web -c Release -o samples/web/out
+python port/deploy.py app samples/web/out web
+python port/deploy.py conf web aspnetcore=1
+python port/deploy.py run 600                 # starts ps5host and streams its log
+
+curl http://$PS5_HOST:5000/info
+```
+
+Your own app needs no changes. Publish it framework-dependent (`dotnet publish -c Release`), upload it with
+`deploy.py app` and point the config at it with `deploy.py conf`.
+
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph PC
+        A[dotnet publish] --> B[IL assemblies]
+        B -. optional .-> C[crossgen2<br/>targetos freebsd]
+        D[dotnet/runtime v10.0.16<br/>+ PS5 patch] --> E[ps5-payload-sdk clang<br/>in Docker]
+        E --> F[ps5host.elf<br/>CoreCLR + JIT + System.Native<br/>+ OpenSSL + ICU]
+    end
+    subgraph PS5
+        G[Payload Manager / elfldr] --> H[ps5host]
+        H --> I[framework<br/>/data/dotnet/shared]
+        H --> J[your app<br/>/data/dotnet/apps/name]
+    end
+    B --> J
+    C --> J
+    F --> G
+```
+
+The patch teaches the FreeBSD runtime about the PS5. Each change has a measured reason; all of them are listed in
+[`port/README.md`](port/README.md#what-the-patch-changes-and-why). Some examples:
+
+- **Signals:** `ucontext` sits 0x30 bytes further on than on FreeBSD.
+- **TLS:** thread-local storage is emulated.
+- **CPUs:** payloads may use only 5 of the 16 cores.
+- **Threads:** the default thread stack is 64 KiB.
+- **JIT memory:** the kernel sometimes refuses to make memory executable and accepts the same call a millisecond later.
+- **libc:** the SDK's libc implements about 230 functions as raw syscall stubs that return error numbers as results.
+
+## Repository layout
+
+| Path | What |
+|---|---|
+| [`port/`](port/) | The CoreCLR port: patch, build scripts, `deploy.py`, ReadyToRun, test runners ([README](port/README.md)) |
+| [`samples/hello`](samples/hello) | Console app: JIT, GC, exceptions, threads, IO, TCP |
+| [`samples/web`](samples/web) | ASP.NET Core minimal API demo (`/`, `/info`, `/version`, `/fib/{n}`, `/echo`) |
+| [`samples/conformance`](samples/conformance) | The 160-check suite that runs on the console |
+| [`samples/plugins`](samples/plugins) | Plugin contract and sample plugins (NuGet dependency, resources, v1/v2, Roslyn) |
+| [`samples/webprobe`](samples/webprobe) | Step-by-step ASP.NET startup probe for debugging |
+| [`tools/loadtest`](tools/loadtest) | Closed-loop HTTP load generator with latency percentiles |
+| [`native/probes`](native/probes) | C++ capability probes for the console, with their raw results |
+| [`docs/`](docs/) | Platform notes |
+
+## Known limitations
+
+- **Memory:** payloads share about 4–6 GiB with the system. The GC heap is capped (512 MiB by default,
+  configurable).
+- **Processes:** `Process.Start` can't spawn processes, and `Process.Threads` lists only the current thread.
+- **Rest mode:** a console woken over the LAN goes back to rest after about 5 minutes unless someone uses the
+  controller, and the payload stops with it.
+- **Debugging:** there is no debugger and no dump. A native crash is logged with registers and a stack you can
+  symbolize.
+- **Plugins:** code in collectible load contexts runs on the JIT, even from ReadyToRun images.
+
+The full list is in [`port/README.md`](port/README.md#known-gaps).
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [`port/README.md`](port/README.md) | Build, deploy, config keys, every runtime change and why, results, known gaps |
+| [`docs/platform.md`](docs/platform.md) | Decisions and measured platform facts (signals, memory, CPUs, files, IPC, toolchain) |
+| [`ps5-dotnet-viability.md`](ps5-dotnet-viability.md) | Probe evidence with numbers |
+| [`ps5-dotnet10-aspnetcore-plan.md`](ps5-dotnet10-aspnetcore-plan.md) | The original plan (milestones M0–M7) |
+| [Issue #1](../../issues/1) | Roadmap and progress |

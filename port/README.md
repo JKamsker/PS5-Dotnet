@@ -7,11 +7,11 @@ Checked or a Release runtime.
 - `samples/web` (ASP.NET Core minimal APIs on Kestrel) serves requests to the LAN. It shuts down cleanly with
   `POST /shutdown` when a token is configured (`env.SHUTDOWN_TOKEN=...`, sent as the `X-Shutdown-Token` header), or
   after `env.RUN_SECONDS=...`. `GET /version` shows which build of the app runs (see `app-swap-demo.sh`).
-- `samples/conformance` runs **159 checks on the console; 157 pass** on both runtimes (2026-12-10). The two failures
-  are listed under "Known gaps". Groups:
+- `samples/conformance` runs **160 checks on the console**. All pass except the active-TCP-listener list (see "Known
+  gaps"); the named `Mutex` works since `ps5syscalls.c` (2026-12-10). Groups:
   - platform: crypto and TLS (static OpenSSL 3.5), ICU cultures/collation/IDN (static ICU 77), IANA time zones,
     process info, file IO and times, FileSystemWatcher, memory-mapped files, sockets, HttpClient/HttpListener, HTTPS,
-    named and anonymous pipes, signals, P/Invoke into libc, EventListener;
+    named and anonymous pipes, named `Mutex`, signals, P/Invoke into libc, EventListener;
   - **plugins**: `AssemblyLoadContext` + `AssemblyDependencyResolver` load separately built plugins with their own
     NuGet dependency and satellite resources; reflection, generics, async across the boundary; collectible unload;
     v1 → v2 swap; `LoadFromStream`; Roslyn compiling and running C# on the console;
@@ -108,8 +108,8 @@ python port/deploy.py release                    # Release CoreLib -> /data/dotn
 python port/deploy.py r2r                        # ReadyToRun builds -> /data/dotnet/{shared,aspnetcore,release}-r2r (~50 s)
 python port/deploy.py conf web aspnetcore=1 r2r=1   # ...and use them (an IL-only app works too; R2R apps: crossgen-app.sh)
 FLAVOR=release python port/deploy.py run 3600    # the same app on the Release runtime (out/ps5host-release.elf)
-curl http://10.0.0.148:5000/info
-curl -X POST -H "X-Shutdown-Token: $TOKEN" http://10.0.0.148:5000/shutdown   # if env.SHUTDOWN_TOKEN is set; or: python port/deploy.py kill
+curl http://$PS5_HOST:5000/info
+curl -X POST -H "X-Shutdown-Token: $TOKEN" http://$PS5_HOST:5000/shutdown   # if env.SHUTDOWN_TOKEN is set; or: python port/deploy.py kill
 ```
 
 `deploy.py` starts the Web File Manager for uploads and stops it again afterwards. Uploads skip files the console
