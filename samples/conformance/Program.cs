@@ -310,6 +310,10 @@ Check("Named pipe", async () =>
     await server.ReadExactlyAsync(buf);
     return Encoding.ASCII.GetString(buf);
 });
+// readlink() on a regular file fails with EINVAL. The SDK's raw syscall stub returned 22 instead (as a length), which
+// made LinkTarget 22 bytes of garbage; the host now links an error-checking readlink (ps5syscalls.c).
+Check("readlink of a regular file (LinkTarget)", () =>
+    new FileInfo(typeof(Harness).Assembly.Location).LinkTarget is null ? "null" : throw new InvalidDataException("LinkTarget of a regular file"));
 Check("Named Mutex", () => { using var m = new Mutex(false, "ps5-conformance"); m.WaitOne(); m.ReleaseMutex(); return "ok"; });
 Check("PosixSignalRegistration(SIGTERM)", () => { using var r = PosixSignalRegistration.Create(PosixSignal.SIGTERM, _ => { }); return "registered"; });
 
