@@ -1,0 +1,13 @@
+@page "/razorpage/{who?}"
+@model HelloModel
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Razor Page</title></head>
+<body>
+    <h1 id="razor-page">Razor Page: @Model.Message</h1>
+    <form method="post">
+        <input asp-for="Name" />
+        <button type="submit">Send</button>
+    </form>
+</body>
+</html>

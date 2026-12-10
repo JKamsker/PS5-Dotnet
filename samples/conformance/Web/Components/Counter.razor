@@ -1,0 +1,17 @@
+@rendermode InteractiveServer
+
+<div class="counter">
+    <p id="counter-label">ps5-counter</p>
+    <p id="count">Count: @count</p>
+    <button id="increment" @onclick="Increment">+1</button>
+</div>
+
+@code {
+    [Parameter] public int Start { get; set; }
+
+    int count;
+
+    protected override void OnInitialized() => count = Start;
+
+    void Increment() => count++;
+}

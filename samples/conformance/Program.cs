@@ -20,6 +20,9 @@ using static Harness;
 string work = Path.Combine(Environment.CurrentDirectory, "conformance-tmp");
 Directory.CreateDirectory(work);
 Console.WriteLine($"{RuntimeInformation.FrameworkDescription} on {RuntimeInformation.OSDescription} ({RuntimeInformation.RuntimeIdentifier})");
+// CONFORMANCE_SERVE_SECONDS=N: serve on the LAN first (PC-side load test), then run the checks.
+CrashTest.RunIfRequested();
+ServeMode.RunIfRequested();
 
 Group("environment");
 Check("ProcessorCount", () => Environment.ProcessorCount);
@@ -337,6 +340,10 @@ Group("console");
 Check("Console.Out", () => { Console.Out.Flush(); return "ok"; });
 Check("Console.IsInputRedirected", () => Console.IsInputRedirected);
 Check("Console.WindowWidth", () => Console.WindowWidth);
+
+PluginChecks.Run();     // plugins built separately (samples/plugins), loaded from plugins/
+DynamicChecks.Run();    // expression trees, IL emit, emitted assemblies, dynamic binder
+WebChecks.Run(work);    // aspnet, stress, perf (needs the ASP.NET Core framework: deploy.py conf ... aspnetcore=1)
 
 int failures = Summary();
 try { Directory.Delete(work, true); } catch { }

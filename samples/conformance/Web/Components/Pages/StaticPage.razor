@@ -1,0 +1,15 @@
+@page "/blazor/ssr"
+
+<PageTitle>Blazor SSR</PageTitle>
+<h1 id="ssr-title">Blazor static SSR</h1>
+<p id="ssr-greeting">Hello @(Name ?? "nobody") from static SSR</p>
+<ul>
+    @for (int i = 1; i <= 3; i++)
+    {
+        <li class="ssr-item">ssr item @i</li>
+    }
+</ul>
+
+@code {
+    [SupplyParameterFromQuery] public string? Name { get; set; }
+}

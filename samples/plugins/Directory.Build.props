@@ -1,0 +1,9 @@
+<Project>
+  <!-- Plugins are built and published on their own (publish.sh), never referenced by the app that loads them. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+  </PropertyGroup>
+</Project>

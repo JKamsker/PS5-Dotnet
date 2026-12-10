@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Shared by the host app (normal reference, loads into the default context) and the plugins (compile-time only). -->
+  <PropertyGroup>
+    <EnableDynamicLoading>false</EnableDynamicLoading>
+  </PropertyGroup>
+</Project>

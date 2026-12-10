@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- A private dependency of GreeterPlugin: shipped next to it, resolved through its .deps.json. -->
+  <PropertyGroup>
+    <EnableDynamicLoading>false</EnableDynamicLoading>
+  </PropertyGroup>
+</Project>

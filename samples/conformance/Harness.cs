@@ -10,7 +10,25 @@ static class Harness
     public static void Group(string name)
     {
         s_group = name;
-        Console.WriteLine($"--- {name}");
+        Console.WriteLine($"--- {name} ({Resources()})");
+    }
+
+    /// <summary>" after N ms" since ps5host started (it exports PS5HOST_START_MS on CLOCK_MONOTONIC, the clock behind
+    /// Environment.TickCount64), or "" when not started by ps5host.</summary>
+    public static string SinceHostStart() =>
+        long.TryParse(Environment.GetEnvironmentVariable("PS5HOST_START_MS"), out long start)
+            ? $" {Environment.TickCount64 - start} ms after host start"
+            : "";
+
+    /// <summary>Threads and memory right now: what a long run on the console tends to run out of.</summary>
+    public static string Resources()
+    {
+        var gc = GC.GetGCMemoryInfo();
+        string threads;
+        try { threads = Process.GetCurrentProcess().Threads.Count.ToString(); }
+        catch (Exception e) { threads = e.GetType().Name; }
+        return $"threads {threads}, pool {ThreadPool.ThreadCount}, heap {GC.GetTotalMemory(false) >> 20} MiB, " +
+               $"committed {gc.TotalCommittedBytes >> 20} MiB, working set {Environment.WorkingSet >> 20} MiB";
     }
 
     // CONFORMANCE_ONLY=io,tls runs only those groups.
@@ -28,8 +46,18 @@ static class Harness
             try { result = body(); }
             catch (Exception e) { error = e; }
         }, 4 * 1024 * 1024) { IsBackground = true };
-        thread.Start();
         string label = $"{s_group}/{name}";
+        try
+        {
+            thread.Start();
+        }
+        catch (OutOfMemoryException e) // pthread_create failed: record it, keep the run going
+        {
+            s_fail++;
+            s_failures.Add($"{label}: cannot start check thread ({e.Message})");
+            Console.WriteLine($"[FAIL] {name}: cannot start check thread: {e.Message} ({Resources()})");
+            return;
+        }
         if (!thread.Join(TimeSpan.FromSeconds(timeoutSeconds)))
         {
             s_timeout++;

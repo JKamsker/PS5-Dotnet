@@ -1,0 +1,28 @@
+@page "/blazor/form"
+
+<PageTitle>Blazor SSR form</PageTitle>
+<EditForm Model="Input" FormName="greet" OnValidSubmit="Submit">
+    <DataAnnotationsValidator />
+    <InputText @bind-Value="Input!.Name" />
+    <ValidationSummary />
+    <button type="submit">Send</button>
+</EditForm>
+@if (result is not null)
+{
+    <p id="form-result">@result</p>
+}
+
+@code {
+    [SupplyParameterFromForm] public FormModel? Input { get; set; }
+
+    string? result;
+
+    protected override void OnInitialized() => Input ??= new();
+
+    void Submit() => result = $"submitted {Input!.Name}";
+
+    public sealed class FormModel
+    {
+        [Required] public string? Name { get; set; }
+    }
+}

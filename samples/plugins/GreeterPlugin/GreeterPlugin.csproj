@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Built twice: PluginVersion=1 and PluginVersion=2 (publish.sh), to swap code without touching the app. -->
+  <PropertyGroup>
+    <PluginVersion Condition="'$(PluginVersion)' == ''">1</PluginVersion>
+    <AssemblyVersion>$(PluginVersion).0.0.0</AssemblyVersion>
+    <DefineConstants Condition="'$(PluginVersion)' == '2'">$(DefineConstants);PLUGIN_V2</DefineConstants>
+    <SatelliteResourceLanguages>de</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Plugin.Contracts\Plugin.Contracts.csproj">
+      <Private>false</Private>
+      <ExcludeAssets>runtime</ExcludeAssets>
+    </ProjectReference>
+    <ProjectReference Include="..\GreeterPlugin.Text\GreeterPlugin.Text.csproj" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,18 @@
+@model HomeViewModel
+@{
+    ViewData["Title"] = "MVC view";
+}
+<h1 id="mvc-title">Hello @Model.Name</h1>
+<p id="runtime">@Model.Runtime</p>
+<a id="self-link" asp-controller="Home" asp-action="Index" asp-route-name="linked">self</a>
+<shout text="quiet"></shout>
+<ul>
+    @foreach (var item in Model.Items)
+    {
+        <partial name="_Item" model="item" />
+    }
+</ul>
+<vc:greeting who="@Model.Name"></vc:greeting>
+@section footer {
+    <span id="footer-section">footer section</span>
+}
