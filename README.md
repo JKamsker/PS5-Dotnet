@@ -3,10 +3,15 @@
 Goal: run ordinary, framework-dependent .NET 10 apps (first a console app, then ASP.NET Core/Kestrel) on the
 PS5's own OS, not NativeAOT and not Linux. Console: CFI-1216A, FW 13.60, onionHEN + kstuff, Payload Manager.
 
-**Status (2026-12-09): working.** A console app and an ASP.NET Core minimal-API app run on the PS5 under CoreCLR
-with the JIT, and Kestrel serves the LAN at about 1000 req/s. 82 of 84 platform conformance checks pass, including
-TLS/HTTPS (static OpenSSL), full globalization (static ICU), time zones and FileSystemWatcher. How to build and run
-it, the list of runtime changes, and the known gaps are in `port/README.md`.
+**Status (2026-12-10): working.** Console apps and ASP.NET Core apps run on the PS5 under CoreCLR with the JIT, on
+a Checked or a Release runtime. On Release the runtime is up 245 ms after launch and Kestrel listens after 1.3 s;
+Kestrel serves ~49 000 req/s on the console (loopback, p99 6 ms) and ~7 400 req/s to a PC over the LAN, where the
+network round trip is the limit. 157 of 159 conformance checks pass on the console: TLS/HTTPS (static OpenSSL), full
+globalization (static ICU), time zones, FileSystemWatcher, plugins loaded with `AssemblyLoadContext` and
+`AssemblyDependencyResolver` (unload, swap, Roslyn compiling C# on the console), dynamic code (`Expression.Compile`,
+`DynamicMethod`, `AssemblyBuilder`), MVC, Razor, Blazor Server, SignalR and WebSockets. Apps are updated by
+replacing only their own files. How to build and run it, the results, the list of runtime changes and the known gaps
+are in `port/README.md`.
 
 | File | What |
 |---|---|
@@ -17,7 +22,9 @@ it, the list of runtime changes, and the known gaps are in `port/README.md`.
 | `native/probes/` | Capability probes (C++ payloads) and their raw results |
 | `port/` | The CoreCLR port itself (see `port/README.md`) |
 | `samples/hello`, `samples/web`, `samples/webprobe` | Console test app, ASP.NET Core demo, step-by-step ASP.NET probe |
-| `samples/conformance` | 84 platform checks (crypto, TLS, ICU, time zones, IO, FSW, MMF, sockets, IPC, interop...) run on the console |
+| `samples/conformance` | 159 checks run on the console: platform (crypto, TLS, ICU, time zones, IO, FSW, MMF, sockets, IPC, interop...), plugins, dynamic code, ASP.NET Core (MVC, Razor, Blazor, SignalR, WebSockets), stress, perf |
+| `samples/plugins` | Plugin contract, sample plugins (NuGet dependency, satellite resources, v1/v2, Roslyn) for the conformance plugin checks |
+| `tools/loadtest` | Closed-loop HTTP load generator with latency percentiles |
 
 ## Decisions
 

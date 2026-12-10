@@ -1,23 +1,34 @@
 # The CoreCLR port
 
-**Status (2026-12-09):** .NET 10.0.16 runs on the PS5 as an ordinary payload, with CoreCLR and the JIT.
+**Status (2026-12-10):** .NET 10.0.16 runs on the PS5 as an ordinary payload, with CoreCLR and the JIT, as a
+Checked or a Release runtime.
 - `samples/hello` passes every step: JIT, LINQ, managed exceptions, hardware faults turned into
   NullReferenceException and DivideByZeroException, GC, threads, async, file IO and TCP.
-- `samples/web` (ASP.NET Core minimal APIs on Kestrel) serves requests to the LAN.
-  - It handled 1000 requests at 32 concurrent connections at ~1000 req/s, p99 49 ms, with no errors.
-  - That was with a Checked runtime, every method JIT-compiled, on the payload's 5 CPUs.
-  - It shuts down cleanly with `POST /shutdown`.
-- `samples/conformance` checks 84 platform features on the console. **82 pass** (2026-12-09 23:15): crypto and TLS
-  (static OpenSSL 3.5), ICU cultures/collation/IDN (static ICU 77), IANA time zones, process info, file IO and times,
-  FileSystemWatcher, memory-mapped files, sockets, HttpClient/HttpListener, HTTPS, named and anonymous pipes,
-  signals, P/Invoke into libc, EventListener. The two failures are listed under "Known gaps".
+- `samples/web` (ASP.NET Core minimal APIs on Kestrel) serves requests to the LAN. It shuts down cleanly with
+  `POST /shutdown` when a token is configured (`env.SHUTDOWN_TOKEN=...`, sent as the `X-Shutdown-Token` header), or
+  after `env.RUN_SECONDS=...`. `GET /version` shows which build of the app runs (see `app-swap-demo.sh`).
+- `samples/conformance` runs **159 checks on the console; 157 pass** on both runtimes (2026-12-10). The two failures
+  are listed under "Known gaps". Groups:
+  - platform: crypto and TLS (static OpenSSL 3.5), ICU cultures/collation/IDN (static ICU 77), IANA time zones,
+    process info, file IO and times, FileSystemWatcher, memory-mapped files, sockets, HttpClient/HttpListener, HTTPS,
+    named and anonymous pipes, signals, P/Invoke into libc, EventListener;
+  - **plugins**: `AssemblyLoadContext` + `AssemblyDependencyResolver` load separately built plugins with their own
+    NuGet dependency and satellite resources; reflection, generics, async across the boundary; collectible unload;
+    v1 → v2 swap; `LoadFromStream`; Roslyn compiling and running C# on the console;
+  - **dynamic code**: `Expression.Compile`, `DynamicMethod`, `AssemblyBuilder` (Run and RunAndCollect),
+    `PersistedAssemblyBuilder`, the `dynamic` binder;
+  - **aspnet**: minimal APIs, MVC, model binding and validation, Razor views and pages, Blazor SSR and an
+    InteractiveServer circuit, SignalR (WebSockets, streaming), WebSockets with permessage-deflate, SSE, HTTP/2,
+    static files, response compression;
+  - **stress** (parallel GC churn, thread pool, timers, finalizers) and **perf** (on-console load test).
+- Results, Checked vs Release, are under "Results" below.
 
 ## Layout
 
 | Path | What |
 |---|---|
 | `runtime/` | `dotnet/runtime` at tag `v10.0.16` (e90aefe1c), with the PS5 changes applied (not committed) |
-| `patches/dotnet-runtime-v10.0.16-ps5.patch` | All runtime changes as one patch (49 files, new files included) |
+| `patches/dotnet-runtime-v10.0.16-ps5.patch` | All runtime changes as one patch (58 files, new files included) |
 | `build-env/` | Docker image `ps5-dotnet-port`: Ubuntu 24.04, clang/lld/cmake, ps5-payload-sdk v0.45, ICU headers, `ps5-clang` wrapper |
 | `thirdparty/openssl/`, `thirdparty/icu/` | Static OpenSSL 3.5.10 and ICU 77.1 for the payload (`build.sh`, link test, notes). Output in the build volume under `/work/thirdparty` |
 | `stage-data.sh` | Stage the data a payload lacks into `../out/dotnet`: `zoneinfo/`, `ssl/cert.pem` (Mozilla CA bundle), `icu/icudt77l.dat` |
@@ -27,6 +38,9 @@
 | `build-managed.sh` | Build CoreLib and the shared framework for `freebsd-x64` |
 | `stage.sh` | Build `ps5host` and copy the host and framework to `../out/` |
 | `deploy.py`, `wfm.py` | Upload the framework/apps/data, write the host config, run the host, stream its log, kill it (`wfm.py`: Web File Manager client) |
+| `tests/` | Host unit tests that run on the PC: `port/dock.sh tests/run-host-tests.sh` (component dependency resolution, runtimeconfig reader) |
+| `run-suite.sh` | One full conformance run on the console plus a LAN load test from the PC: `port/run-suite.sh release 20` |
+| `app-swap-demo.sh` | Update an app by replacing only its files: builds `samples/web` as app-v1, then app-v2, and prints `GET /version` after each |
 
 ## Build from scratch
 
@@ -51,6 +65,11 @@ port/dock.sh build-managed.sh
 port/dock.sh stage.sh
 # 4b. Time zones, CA certificates, ICU data -> out/dotnet/{zoneinfo,ssl,icu}
 port/dock.sh stage-data.sh
+
+# 4c. Optional Release runtime, side by side with Checked (own obj dir, own CoreLib):
+FLAVOR=Release port/dock.sh build-clr.sh        # stops at the vxsort targets, like Checked
+FLAVOR=Release port/dock.sh build-managed.sh
+FLAVOR=Release port/dock.sh stage.sh            # -> out/ps5host-release.elf, out/dotnet/release/System.Private.CoreLib.dll
 ```
 
 Builds run in the docker volume `ps5-dotnet-work`, a Linux filesystem; Windows bind mounts are far too slow for a
@@ -74,13 +93,17 @@ python port/deploy.py data                       # zoneinfo/ (1.3 MB), ssl/ (170
 python port/deploy.py app samples/web/out web    # -> /data/dotnet/apps/web
 python port/deploy.py conf web aspnetcore=1      # writes /data/dotnet/ps5host.conf
 python port/deploy.py run 3600                   # sends out/ps5host.elf to elfldr :9021, streams the log (TCP :5100)
+python port/deploy.py release                    # Release CoreLib -> /data/dotnet/release (once per build)
+FLAVOR=release python port/deploy.py run 3600    # the same app on the Release runtime (out/ps5host-release.elf)
 curl http://10.0.0.148:5000/info
-curl -X POST http://10.0.0.148:5000/shutdown     # or: python port/deploy.py kill
+curl -X POST -H "X-Shutdown-Token: $TOKEN" http://10.0.0.148:5000/shutdown   # if env.SHUTDOWN_TOKEN is set; or: python port/deploy.py kill
 ```
 
 `deploy.py` starts the Web File Manager for uploads and stops it again afterwards. Uploads skip files the console
 already has (same size, written after the local file changed); `DEPLOY_FORCE=1` sends everything. `app` always
-uploads every file. Failed uploads are retried, reloading the file manager if it exited.
+uploads its top-level files every time and subfolders (e.g. `plugins/`) only when changed. Failed uploads are
+retried, reloading the file manager if it exited. If elfldr is not listening on :9021, `run` uploads the host ELF to
+`/data/pldmgr/payloads/ps5dotnet/` and starts it through the Payload Manager (`loadpayload`) instead.
 
 **The console rests itself about 5 minutes after a network wake** (firmware behaviour, see PsPsPs5
 `docs/ps5-wake.md`), and the payloads stop with it. Plan console work in such windows, or pick up the controller.
@@ -102,11 +125,16 @@ uploads every file. Failed uploads are retried, reloading the file manager if it
 | `timezone` | console offset | `TZ`, e.g. `Europe/Vienna`. Without it the console's UTC offset becomes a fixed `Etc/GMT±N` zone (no DST rules) |
 | `culture` | console language | `LANG`, e.g. `de-DE` |
 | `hostname` | `ps5` | `HOSTNAME`, i.e. `Environment.MachineName` and `Dns.GetHostName` (the console has none) |
+| `arg=...` | — | App arguments, repeatable |
+
+After `ps5host.conf` the host reads `ps5host.<flavor>.conf` (`checked` or `release`) if it exists, so one config
+serves both runtimes. `deploy.py conf` writes `ps5host.release.conf` with
+`framework=/data/dotnet/release:<framework>`: the Release CoreLib must match the Release runtime, and the first
+framework folder that has an assembly wins.
 
 The host also sets these unless the config sets them with `env.`: `HOME=<root>/home`, `TZDIR=<root>/zoneinfo`,
 `ICU_DATA=<root>/icu`, `SSL_CERT_FILE=<root>/ssl/cert.pem` (each only if present), and
 `DOTNET_NAMED_PIPE_DIR=/system_tmp/dotnet-pipes`. Without ICU data it runs globalization-invariant.
-| `arg=...` | — | App arguments, repeatable |
 
 ## What the patch changes, and why
 
@@ -127,6 +155,15 @@ distro-agnostic `dlopen` shim). P/Invokes into those libraries go through `PINVO
 - `ps5compat.c` supplies what the SDK libc lacks: getline/getdelim, waitid, the getgrent family and
   `dl_iterate_phdr`.
 - Before the runtime starts, the host reopens fds 0–2 if they are closed, because a payload starts without them.
+- `componentdeps.cpp` answers the `libhostpolicy` P/Invokes behind `AssemblyDependencyResolver`
+  (`corehost_resolve_component_dependencies`, `corehost_set_error_writer`). It reads the plugin's `.deps.json`:
+  runtime assets, `runtimeTargets` for freebsd/unix RIDs, native folders, satellite folders; without a `.deps.json`
+  every `*.dll` beside the plugin is used. Errors use hostpolicy's codes and messages.
+- `crashreport.cpp` reports a fatal signal the runtime does not handle (signal, fault address, registers, a
+  frame-pointer walk and an anchor address for `addr2line`) before the payload exits with 128 + signal. Without it, a
+  crashed payload just stops logging.
+- The host exports `PS5HOST_START_MS` and logs `runtime initialized after N ms`; apps can report their own startup
+  time from it (the conformance serve mode does).
 
 | Area | Change | Reason |
 |---|---|---|
@@ -140,6 +177,7 @@ distro-agnostic `dlopen` shim). P/Invokes into those libraries go through `PINVO
 | Process | Exe path from `DOTNET_PS5_EXE_PATH`; no process start-time key | `kern.proc.pathname` and `KERN_PROC_PID` fail |
 | Net | FreeBSD 11 `xinpcb` layout | SDK headers are FreeBSD 11.4 |
 | Images | Linux/macOS/NetBSD/SunOS **ReadyToRun images load as IL** (`pedecoder.*`, `readytoruninfo.cpp`); their copies stay non-executable (`peimagelayout.cpp`) | Official ASP.NET packs ship only foreign-OS R2R. The PS5 kernel intermittently refuses RW→RX `mprotect` on those copies (EPERM, which surfaced as "Incorrect function" load failures) |
+| JIT memory | `minipal_ps5_mprotect`/`minipal_ps5_mmap` (`minipal/ps5.h`) retry EPERM up to 8 times (1, 2, 3… ms apart), used for committing double-mapped code pages, thunk templates, and the PAL's `VirtualAlloc(MEM_COMMIT)`/`VirtualProtect`; each retry is logged (`ps5: mprotect(...) refused (EPERM), retrying`) | The kernel now and then refuses to make a page executable and accepts the identical call ~1 ms later: 4–9 times in a 3-minute conformance run, every time on the 2nd attempt. Before, a refused commit of a new code heap's first page killed the runtime (`CreateCodeHeap` assert `heapSize >= initialRequestSize` on Checked, out of memory on Release). `native/probes/execprobe` committed 1 GiB of executable memory five ways (RWX, reserve+RX, shm double mapping) without hitting a limit, so it is not a quota |
 | Names | `pthread_set_name_np` | No `pthread_setname_np` |
 | Process | `GetProcInfo`: `KERN_PROC_PROC` for all processes, `KERN_PROC_PID` without threads as fallback; entries repacked by `ki_structsize`; `WorkingSet` = `ki_rssize` × page size | `KERN_PROC_ALL` and `KERN_PROC_PID\|INC_THREAD` → ENOENT; the kernel's `kinfo_proc` is 1096 bytes, the SDK's 1088; `ki_rssize` is in pages (upstream multiplied nothing) |
 | Files | `HAVE_FUTIMENS`/`HAVE_UTIMENSAT` forced off (`futimes` used) | Broken stubs: return 3 / 13 with errno 0, so `File.Copy` hit an assert (`native/probes/sysprobe`) |
@@ -154,6 +192,35 @@ distro-agnostic `dlopen` shim). P/Invokes into those libraries go through `PINVO
 Host defaults: `DOTNET_hostBuilder__reloadConfigOnChange=false`. FileSystemWatcher works now, but every watcher is a
 polling thread, so config reload stays opt-in (`env.DOTNET_hostBuilder__reloadConfigOnChange=true`).
 
+## Results
+
+Console runs of 2026-12-10, from `port/run-suite.sh <flavor> 20` (logs in `../out/suite-*.log`, not committed). Both
+runtimes use the same Release framework libraries; only coreclr, the JIT and CoreLib differ. No ReadyToRun: every
+method is JIT-compiled. The payload gets 5 CPUs, a 512 MiB GC heap limit, workstation GC.
+
+| | Checked | Release |
+|---|---|---|
+| Host start → runtime initialized | 761 ms | **245 ms** |
+| Host start → Kestrel listening (conformance serve mode) | 5.6 s | **1.3 s** |
+| First request over the LAN (cold `/plaintext`) | 3.7 s | **0.76 s** |
+| LAN `/plaintext`, 32 connections, 20 s, from a PC | 6 759 req/s, p50 4.4 / p95 6.5 / p99 7.5 ms | 7 194 req/s, p50 4.3 / p95 6.2 / p99 7.1 ms |
+| LAN `/json` | 6 437 req/s, p99 10.2 ms | 7 380 req/s, p99 7.0 ms |
+| On-console loopback `/plaintext` (perf group, 32 connections, 10 s) | 14 404 req/s, p99 13.6 ms | **43 957 req/s**, p99 6.0 ms |
+| On-console loopback `/json` | 14 075 req/s, p99 13.8 ms | **48 989 req/s**, p99 5.8 ms |
+| Errors under load | 0 | 0 |
+| Roslyn: compile + run a C# snippet on the console | 39.9 s | 9.9 s |
+| GC pause total, start through the stress group (~0.9–1 GiB allocated) | 4.1 s | 1.4 s |
+| Conformance | 157 / 159 | 157 / 159 |
+
+The LAN numbers are bound by the network round trip, not the console: 32 closed-loop connections at ~4.3 ms each
+allow ~7 400 req/s, and both runtimes sit there. The loopback numbers are the console's capacity (client and
+server share its 5 CPUs). Working set at the start of the ASP.NET group: 303 MiB Checked, 163 MiB Release; at the end
+of the run: 398 MiB / 231 MiB. The Release `/plaintext` run had one 236 ms outlier (max); p99 stayed at 7.1 ms.
+
+App update without touching the host or framework (`port/app-swap-demo.sh release`): only the app folder's 6 files
+are uploaded, and `GET /version` changes from `{"build":"app-v1","mvid":"d40785f2-…"}` to
+`{"build":"app-v2","mvid":"4be1fffa-…"}`. Plugins swap in-process too (conformance "swap code: unload v1, load v2").
+
 ## Known gaps
 
 Conformance (`samples/conformance`, run with `python port/deploy.py conf conformance` + `run`; `env.CONFORMANCE_ONLY=ipc`
@@ -166,13 +233,21 @@ picks groups, `env.CONFORMANCE_STACKS=1` prints full exceptions):
 - **`mkfifo`** is a broken stub (returns 45, errno 0).
 
 Other:
-- **Startup is slow:** about 7 s to start Kestrel and about 3.5 s for the first request, all JIT with a Checked
-  runtime. Next steps: a Release runtime build, and ReadyToRun images compiled for freebsd-x64.
-- **Intermittent `CreateCodeHeap` assert** (`heapSize >= initialRequestSize`) at startup, seen once in ~10 runs. Most
-  likely the same intermittent EPERM when memory turns executable; a rerun works.
+- **Unexplained silent stops:** in 2 of 8 full-suite runs since the retry fix (once Checked during the crypto group, once Release after
+  the ASP.NET group) the payload stopped without any message. That was before the crash reporter existed; the next
+  one should be reported in the log. If nothing is reported, the kernel killed the process (SIGKILL).
+- **`Process.Threads`** lists 1 thread: the kernel refuses `KERN_PROC_PID | KERN_PROC_INC_THREAD`.
+- **Startup is all JIT:** ReadyToRun images compiled for freebsd-x64 would cut the remaining ~1 s.
+- **Soak test:** the 30–60 min soak from issue #1 needs a console woken by hand; after a network wake it rests
+  itself after ~5 minutes.
 - **DNS** has no `/etc/hosts` or `/etc/resolv.conf`; only `localhost` was tested (conformance stays on loopback).
 - **Kerberos/Negotiate** and serial ports are not built.
 - **Unknown file-system type** shows as "unknown" in `DriveInfo`.
 - **Debugging:** no debugger or `createdump`. Diagnose with PAL tracing (`env.PAL_DBG_CHANNELS`,
   `env.PAL_API_TRACING=stderr`) and probe apps like `samples/webprobe`. That probe interrupts a blocked request
-  thread to get a stack trace.
+  thread to get a stack trace. A native crash is logged by the host (`ps5host: fatal signal ...`, registers and
+  frames; try it with `env.CONFORMANCE_CRASH=native`). The host loads at `0x200000000` (the `anchor` line shows it:
+  anchor minus `InstallCrashReporter`'s link address), JIT code lives around `0x18…`, libc at `0x8…`. Symbolize host
+  frames in the container; `llvm-symbolizer` finds `ps5host.dbg` beside the unstripped ELF:
+  `llvm-symbolizer --obj=/work/runtime/artifacts/obj/coreclr/freebsd.x64.Release/hosts/ps5host/ps5host -f -C 0x858a4`
+  (address minus `0x200000000`, minus 1 for return addresses).
