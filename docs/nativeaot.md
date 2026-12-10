@@ -82,9 +82,14 @@ These are part of `port/patches/dotnet-runtime-v10.0.16-ps5.patch` and apply onl
 | `Runtime/CMakeLists.txt` | `-Dlibunwind=nativeaot_libunwind` | The SDK links its own libunwind for libc++abi. The linker merged the two copies' identical template instantiations, built with different settings, and exception dispatch crashed with a null LSDA |
 | `Bootstrap/main.cpp` | Entry point `__ps5_nativeaot_main` instead of `main` | `main` is the start code in `libps5aot.a` |
 
-ILC runs with `--noinlinetls`, since thread-local storage is emulated, and without dehydration (`IlcDehydrate=false`).
-With dehydration, `hello` is 0.4 MB smaller but crashes in its first GC (SIGBUS in `gc_heap::mark_object_simple`
-while it scans stack roots). This has not been investigated yet.
+ILC runs without dehydration (`IlcDehydrate=false`). With dehydration, `hello` is 0.4 MB smaller but crashes in its
+first GC: SIGBUS (code 3) in `gc_heap::mark_object_simple` while it scans stack roots
+(`UnixNativeCodeManager::EnumGcRefs`). The faulting address is in the ELF's `.text` (offset 0x52129; the SDK's linker
+script puts code at offset 0 and the `.hydrated` section last), so the GC took a code address, most likely a return
+address, for an object reference and tried to set its mark bit. Why dehydration changes the stack walk is not known yet.
+
+No `--noinlinetls` is needed: ILC inlines thread statics only for Linux and Windows targets (`ILCompiler/Program.cs`),
+so for FreeBSD it already goes through the runtime's helpers, which work with emulated TLS.
 
 ## Tested on the console
 

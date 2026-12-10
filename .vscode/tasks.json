@@ -1,0 +1,67 @@
+{
+  // Run .NET projects on the PS5 (port/ide.py). Set PS5_HOST to the console's address in your environment.
+  // "PS5: run" builds the project of the file open in the editor, uploads only the app (the runtime is installed on
+  // the console: python port/deploy.py framework / aspnetcore / data once) and streams its output here.
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "PS5: run (JIT)",
+      "type": "process",
+      "command": "python",
+      "args": ["${workspaceFolder}/port/ide.py", "run", "${fileDirname}"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": "$msCompile",
+      "presentation": { "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "PS5: run (NativeAOT)",
+      "type": "process",
+      "command": "python",
+      "args": ["${workspaceFolder}/port/ide.py", "run", "${fileDirname}", "--aot"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": "$msCompile",
+      "presentation": { "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "PS5: run project...",
+      "type": "process",
+      "command": "python",
+      "args": ["${workspaceFolder}/port/ide.py", "run", "${input:ps5Project}"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": "$msCompile",
+      "presentation": { "panel": "dedicated", "clear": true }
+    },
+    {
+      // Started by the "PS5: debug" launch configurations: a Debug build that waits before Main for the debugger.
+      "label": "PS5: run for debugging",
+      "type": "process",
+      "command": "python",
+      "args": ["${workspaceFolder}/port/ide.py", "run", "${fileDirname}", "--debug"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "ps5",
+        "pattern": { "regexp": "^__never_matches__$" },
+        "background": { "beginsPattern": "^\\[ide\\] dotnet publish", "endsPattern": "debugger transport listening|cannot listen" }
+      },
+      "presentation": { "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "PS5: stop",
+      "type": "process",
+      "command": "python",
+      "args": ["${workspaceFolder}/port/ide.py", "stop"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": []
+    }
+  ],
+  "inputs": [
+    {
+      "id": "ps5Project",
+      "type": "pickString",
+      "description": "Project to run on the PS5",
+      "options": ["samples/hello", "samples/web", "samples/conformance"],
+      "default": "samples/web"
+    }
+  ]
+}

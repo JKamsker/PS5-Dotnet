@@ -120,6 +120,33 @@ uploads its top-level files every time and subfolders (e.g. `plugins/`) only whe
 retried, reloading the file manager if it exited. If elfldr is not listening on :9021, `run` uploads the host ELF to
 `/data/pldmgr/payloads/ps5dotnet/` and starts it through the Payload Manager (`loadpayload`) instead.
 
+### Installed apps and launchers
+
+The framework folders are the installed runtime, as on a PC; `ps5host.elf` plays the part of `dotnet`. Installed
+apps start by name, from the PC or from the console's own menu, and nothing but the app is uploaded:
+
+```bash
+dotnet publish samples/web -c Release -o out/apps/web -p:UseAppHost=false
+port/dock.sh launcher/build.sh                    # once: the launcher payload (out/launcher.elf, 110 KB)
+python port/deploy.py install-app out/apps/web web aspnetcore=1
+python port/deploy.py start web 600               # or pick "web" in the Payload Manager (folder dotnet-apps)
+python port/deploy.py apps                        # installed launchers
+```
+
+`install-app` uploads the app to `/data/dotnet/apps/<name>`, writes its own config there (`<name>.conf`, plus
+`<name>.release.conf` for the Release host), uploads `ps5host.elf` to the Payload Manager folder if the console's copy
+is not current, and installs a launcher, `/data/pldmgr/payloads/dotnet-apps/<name>.elf`. The launcher
+(`port/launcher/launcher.c`) does not contain the runtime. It writes the app's config path to
+`/data/dotnet/launch.req` and asks the Payload Manager on loopback to start the installed host. The host takes that
+request once, and only if it is less than a minute old, so a failed launch cannot redirect a later start; without one
+it reads `/data/dotnet/ps5host.conf` as before. When a launch fails, the launcher shows a console notification.
+`deploy.py install-app` writes the app's paths into its copy of the launcher, so one build serves every app.
+Installed apps log to `/data/dotnet/logs/<name>.log` and wait 5 s for a log client on :5100 (`deploy.py start`
+connects within that time).
+
+[`port/ide.py`](ide.py) wraps publish, `install-app` and `start` for IDE run configurations: see
+[docs/debugging.md](../docs/debugging.md).
+
 **The console rests itself about 5 minutes after a network wake** (firmware behaviour, see PsPsPs5
 `docs/ps5-wake.md`), and the payloads stop with it. Plan console work in such windows, or pick up the controller.
 
@@ -143,7 +170,8 @@ retried, reloading the file manager if it exited. If elfldr is not listening on 
 | `arg=...` | — | App arguments, repeatable |
 
 After `ps5host.conf` the host reads `ps5host.<flavor>.conf` (`checked` or `release`) if it exists, so one config
-serves both runtimes. `deploy.py conf` writes `ps5host.release.conf` with
+serves both runtimes. The overlay's settings win: its `arg=` lines, if it has any, replace the base's, and `env.X` or
+`prop.X` replace a value of the same name. Lines may be of any length. `deploy.py conf` writes `ps5host.release.conf` with
 `framework=/data/dotnet/release:<framework>`: the Release CoreLib must match the Release runtime, and the first
 framework folder that has an assembly wins.
 
@@ -171,11 +199,13 @@ distro-agnostic `dlopen` shim). P/Invokes into those libraries go through `PINVO
 - `ps5env.cpp` sets the platform defaults listed above; `runtimeconfig.cpp` reads the app's runtime properties.
 - `ps5compat.c` supplies what the SDK libc lacks: getline/getdelim, waitid, the getgrent family and
   `dl_iterate_phdr`.
-- `ps5syscalls.c` replaces 15 of the SDK libc's **raw syscall stubs** (`openat`, `mkdirat`, `unlinkat`, `fstatat`,
-  `link`, `symlink`, `mkfifo`, `readlink`, `futimens`, `utimensat`, `statfs`, `fstatfs`, `getfsstat`, `pathconf`,
-  `dup`), linked in with `-Wl,--wrap`. The SDK implements about 230 libc functions as a bare `syscall` instruction
-  that ignores the carry flag: a failed call returns the error number as its result and leaves `errno` alone, so
-  `openat` failing with ENOENT returns "fd 2". The wrappers check the flag and return -1 with `errno` set.
+- `ps5syscalls.c` replaces 22 of the SDK libc's **raw syscall stubs**, every one that the runtime, System.Native,
+  ICU or OpenSSL reference (list: `ps5syscalls.list`, read by this CMakeLists and by the NativeAOT link), linked in
+  with `-Wl,--wrap`. The SDK implements about 230 libc functions as a bare `syscall` instruction that ignores the carry
+  flag: a failed call returns the error number as its result and leaves `errno` alone, so `openat` failing with
+  ENOENT returns "fd 2". The wrappers check the flag and return -1 with `errno` set. `fork` also reads rdx, which the
+  kernel sets to 1 in the child (the stub returned the parent's pid there, so the child thought it was the parent);
+  `vfork` is `fork`. `umask` (cannot fail) and `posix_fadvise` (returns the error number by design) stay as they are.
 - Before the runtime starts, the host reopens fds 0–2 if they are closed, because a payload starts without them.
 - `componentdeps.cpp` answers the `libhostpolicy` P/Invokes behind `AssemblyDependencyResolver`
   (`corehost_resolve_component_dependencies`, `corehost_set_error_writer`). It reads the plugin's `.deps.json`:
@@ -275,12 +305,17 @@ Other:
 - **`Process.Threads`** lists 1 thread: the kernel refuses `KERN_PROC_PID | KERN_PROC_INC_THREAD`.
 - **ReadyToRun in plugins:** code in a collectible `AssemblyLoadContext` runs on the JIT even from an R2R image
   (CoreCLR does not use R2R code for collectible assemblies), so Roslyn in the plugin check still takes ~6 s.
-- **Soak test:** the 30–60 min soak from issue #1 needs a console woken by hand; after a network wake it rests
-  itself after ~5 minutes.
+- **Soak test:** `port/soak.py <minutes> [jit|aot]` runs `samples/web` under repeated LAN load and samples memory and
+  GC counts. After a network wake the console rests itself after ~5 minutes, so longer runs need a console woken by
+  hand, or a wake command in `PS5_KEEPAWAKE_CMD`.
+- **Child processes:** `execve` only runs signed programs, so `Process.Start` throws (`Win32Exception`, EACCES).
 - **DNS** has no `/etc/hosts` or `/etc/resolv.conf`; only `localhost` was tested (conformance stays on loopback).
 - **Kerberos/Negotiate** and serial ports are not built.
 - **Unknown file-system type** shows as "unknown" in `DriveInfo`.
-- **Debugging:** no debugger or `createdump`. Diagnose with PAL tracing (`env.PAL_DBG_CHANNELS`,
+- **Debugging:** managed debugging of JIT apps works on the console: a TCP transport in the runtime, and on the PC
+  PS5-target `mscordbi`/DAC plus a patched netcoredbg ([port/debugger/](debugger)). See
+  [docs/debugging.md](../docs/debugging.md). No `createdump`.
+  `dotnet-trace`, `dotnet-counters`, `dotnet-stack` and `dotnet-gcdump` work over TCP (same page). Diagnose with PAL tracing (`env.PAL_DBG_CHANNELS`,
   `env.PAL_API_TRACING=stderr`) and probe apps like `samples/webprobe`. That probe interrupts a blocked request
   thread to get a stack trace. A native crash is logged by the host (`ps5host: fatal signal ...`, registers and
   frames; try it with `env.CONFORMANCE_CRASH=native`). The host loads at `0x200000000` (the `anchor` line shows it:

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http.Features;
@@ -10,6 +11,10 @@ using static Harness;
 namespace ConformanceWeb;
 
 public sealed record JsonMessage(string Message);
+
+// Source-generated JSON metadata: NativeAOT has no reflection-based serializer (without it every endpoint returns 500).
+[JsonSerializable(typeof(JsonMessage))]
+internal sealed partial class PerfJson : JsonSerializerContext;
 
 /// <summary>
 /// Startup numbers and a loopback HTTP benchmark: client and server share the process (and its 5 cores on the
@@ -162,6 +167,7 @@ sealed class PerfServer : IAsyncDisposable
         var sw = Stopwatch.StartNew();
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [] });
         builder.Logging.ClearProviders();
+        builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.TypeInfoResolverChain.Insert(0, PerfJson.Default));
         builder.WebHost.ConfigureKestrel(k =>
         {
             k.AddServerHeader = false;

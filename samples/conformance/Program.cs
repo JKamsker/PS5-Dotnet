@@ -14,6 +14,9 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using static Harness;
+#if PS5_AOT
+using ConformanceWeb;
+#endif
 
 // Broad runtime conformance check for the PS5 port. Everything stays on the console: loopback networking only,
 // files under the working directory. Each check is isolated (own thread, timeout).
@@ -22,7 +25,9 @@ Directory.CreateDirectory(work);
 Console.WriteLine($"{RuntimeInformation.FrameworkDescription} on {RuntimeInformation.OSDescription} ({RuntimeInformation.RuntimeIdentifier})");
 // CONFORMANCE_SERVE_SECONDS=N: serve on the LAN first (PC-side load test), then run the checks.
 CrashTest.RunIfRequested();
+#if !PS5_AOT
 ServeMode.RunIfRequested();
+#endif
 
 Group("environment");
 Check("ProcessorCount", () => Environment.ProcessorCount);
@@ -42,6 +47,25 @@ Check("TotalProcessorTime", () => Process.GetCurrentProcess().TotalProcessorTime
 Check("WorkingSet64", () => Process.GetCurrentProcess().WorkingSet64);
 Check("Threads.Count", () => Process.GetCurrentProcess().Threads.Count);
 Check("GetProcesses", () => Process.GetProcesses().Length);
+// Child processes: the kernel only executes signed programs, so Process.Start cannot run anything useful; it must fail
+// with an exception. System.Native checks access(X_OK) before it forks, and payload files are not executable (EACCES);
+// had it forked, the child would fail in execve (ENOEXEC) and _exit. fork itself: conformance-aot, group aot.
+Check("Process.Start of a non-program fails cleanly", () =>
+{
+    Directory.CreateDirectory(work);
+    string notProgram = Path.Combine(work, "not-a-program");
+    File.WriteAllBytes(notProgram, [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]);
+    File.SetUnixFileMode(notProgram, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    try
+    {
+        using var p = Process.Start(new ProcessStartInfo(notProgram) { UseShellExecute = false });
+        throw new InvalidOperationException($"started pid {p?.Id}");
+    }
+    catch (System.ComponentModel.Win32Exception e) when (e.NativeErrorCode is 8 or 13)
+    {
+        return $"Win32Exception {e.NativeErrorCode} ({(e.NativeErrorCode == 8 ? "ENOEXEC" : "EACCES")})";
+    }
+}, 30);
 
 Group("gc");
 Check("IsServerGC/LatencyMode", () => $"{GCSettings.IsServerGC} {GCSettings.LatencyMode}");
@@ -313,7 +337,12 @@ Check("Named pipe", async () =>
 // readlink() on a regular file fails with EINVAL. The SDK's raw syscall stub returned 22 instead (as a length), which
 // made LinkTarget 22 bytes of garbage; the host now links an error-checking readlink (ps5syscalls.c).
 Check("readlink of a regular file (LinkTarget)", () =>
-    new FileInfo(typeof(Harness).Assembly.Location).LinkTarget is null ? "null" : throw new InvalidDataException("LinkTarget of a regular file"));
+{
+    // A file of our own: Assembly.Location is empty under NativeAOT.
+    string f = Path.Combine(work, "regular.txt");
+    File.WriteAllText(f, "x");
+    return new FileInfo(f).LinkTarget is null ? "null" : throw new InvalidDataException("LinkTarget of a regular file");
+});
 Check("Named Mutex", () => { using var m = new Mutex(false, "ps5-conformance"); m.WaitOne(); m.ReleaseMutex(); return "ok"; });
 Check("PosixSignalRegistration(SIGTERM)", () => { using var r = PosixSignalRegistration.Create(PosixSignal.SIGTERM, _ => { }); return "registered"; });
 
@@ -345,9 +374,16 @@ Check("Console.Out", () => { Console.Out.Flush(); return "ok"; });
 Check("Console.IsInputRedirected", () => Console.IsInputRedirected);
 Check("Console.WindowWidth", () => Console.WindowWidth);
 
+#if PS5_AOT
+// NativeAOT build (samples/conformance-aot): no JIT, so no plugins, dynamic code or MVC/Razor/Blazor.
+AotChecks.Run();        // what is specific to the AOT payload (native C++ exceptions, process start, sleeps)
+StressChecks.Run(work);
+PerfChecks.Run();
+#else
 PluginChecks.Run();     // plugins built separately (samples/plugins), loaded from plugins/
 DynamicChecks.Run();    // expression trees, IL emit, emitted assemblies, dynamic binder
 WebChecks.Run(work);    // aspnet, stress, perf (needs the ASP.NET Core framework: deploy.py conf ... aspnetcore=1)
+#endif
 
 int failures = Summary();
 try { Directory.Delete(work, true); } catch { }

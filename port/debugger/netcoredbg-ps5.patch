@@ -1,0 +1,205 @@
+diff --git a/src/debugger/manageddebugger.cpp b/src/debugger/manageddebugger.cpp
+index d6e8daa..e4ff02a 100644
+--- a/src/debugger/manageddebugger.cpp
++++ b/src/debugger/manageddebugger.cpp
+@@ -551,6 +551,56 @@ static std::string GetCLRPath(dbgshim_t &dbgshim, DWORD pid, int timeoutSec = 3)
+     return result;
+ }
+ 
++// PS5 port: attach to a runtime on another machine over the TCP debugger transport (DOTNET_DbgTransportConnect,
++// see the runtime's debug/inc/twowaypipe.h). dbgshim cannot find that runtime: load the PS5-target mscordbi
++// (NCDB_REMOTE_DBI, with its DAC next to it) and hand it the connection; the runtime says where it is when the
++// connection opens. The managed part runs on this machine's own .NET (NCDB_REMOTE_HOST_CORECLR).
++static bool IsRemoteTarget()
++{
++    const char *connectTo = getenv("DOTNET_DbgTransportConnect");
++    return connectTo != nullptr && connectTo[0] != '\0';
++}
++
++static HRESULT CreateRemoteCordb(DWORD pid, IUnknown **ppCordb)
++{
++    const char *dbiPath = getenv("NCDB_REMOTE_DBI");
++    if (dbiPath == nullptr || dbiPath[0] == '\0')
++    {
++        LOGE("NCDB_REMOTE_DBI is not set (path of the PS5-target libmscordbi.so)");
++        return E_INVALIDARG;
++    }
++    DLHandle dbi = DLOpen(dbiPath);
++    if (!dbi)
++    {
++        LOGE("Unable to load %s", dbiPath);
++        return E_FAIL;
++    }
++    // dlopen does not run DllMain, which initializes mscordbi's PAL (shared with its DAC) and its transport: dbgshim
++    // loads it with the PAL's LoadLibrary instead. Do what LoadLibrary does: register the module with the PAL
++    // (initializes it), then call DllMain(DLL_PROCESS_ATTACH).
++    typedef void *(*RegisterModule)(const char *lpLibFileName);
++    typedef int (*DllMainEntry)(void *hInstance, DWORD dwReason, void *lpReserved);
++    RegisterModule registerModule = (RegisterModule)DLSym(dbi, "PAL_RegisterModule");
++    DllMainEntry dllMain = (DllMainEntry)DLSym(dbi, "DllMain");
++    void *hInstance = registerModule != nullptr ? registerModule(dbiPath) : nullptr;
++    if (hInstance == nullptr || dllMain == nullptr || !dllMain(hInstance, 1 /* DLL_PROCESS_ATTACH */, nullptr))
++    {
++        LOGE("%s: PAL_RegisterModule or DllMain failed", dbiPath);
++        return E_FAIL;
++    }
++    typedef HRESULT (*CreateCordbObjectEx)(int iDebuggerVersion, DWORD pid, LPCWSTR lpApplicationGroupId, HMODULE hmodTargetCLR, IUnknown **ppCordb);
++    CreateCordbObjectEx createCordb = (CreateCordbObjectEx)DLSym(dbi, "CoreCLRCreateCordbObjectEx");
++    if (createCordb == nullptr)
++    {
++        LOGE("%s has no CoreCLRCreateCordbObjectEx", dbiPath);
++        return E_FAIL;
++    }
++    // A null runtime module: the transport reports the remote runtime's base address once connected.
++    HRESULT hr = createCordb(CorDebugVersion_4_0, pid, nullptr, nullptr, ppCordb);
++    LOGI("Remote target %s: CoreCLRCreateCordbObjectEx from %s: 0x%08x", getenv("DOTNET_DbgTransportConnect"), dbiPath, (unsigned)hr);
++    return hr;
++}
++
+ HRESULT ManagedDebuggerHelpers::Startup(IUnknown *punk)
+ {
+     HRESULT Status;
+@@ -592,7 +642,9 @@ HRESULT ManagedDebuggerHelpers::Startup(IUnknown *punk)
+     lockProcessRWLock.unlock();
+ 
+ #ifdef FEATURE_PAL
+-    GetWaitpid().SetupTrackingPID(m_processId);
++    // A remote target's pid is not a process on this machine.
++    if (!IsRemoteTarget())
++        GetWaitpid().SetupTrackingPID(m_processId);
+ #endif // FEATURE_PAL
+ 
+     return S_OK;
+@@ -877,6 +929,31 @@ HRESULT ManagedDebuggerHelpers::AttachToProcess()
+ 
+     IfFailRet(CheckNoProcess());
+ 
++    if (IsRemoteTarget())
++    {
++        const char *hostClr = getenv("NCDB_REMOTE_HOST_CORECLR");
++        if (hostClr == nullptr || hostClr[0] == '\0')
++        {
++            LOGE("NCDB_REMOTE_HOST_CORECLR is not set (this machine's libcoreclr.so, for the managed part)");
++            return E_INVALIDARG;
++        }
++        m_clrPath = hostClr;
++
++        ToRelease<IUnknown> pRemoteCordb;
++        IfFailRet(CreateRemoteCordb(m_processId, &pRemoteCordb));
++
++        m_unregisterToken = nullptr;
++        Status = Startup(pRemoteCordb);
++        LOGI("Remote target: attach: 0x%08x", (unsigned)Status);
++        IfFailRet(Status);
++
++        std::unique_lock<std::mutex> lockRemoteAttached(m_processAttachedMutex);
++        if (!m_processAttachedCV.wait_for(lockRemoteAttached, startupWaitTimeout, [this]{return m_processAttachedState == ProcessAttachedState::Attached;}))
++            return E_FAIL;
++
++        return S_OK;
++    }
++
+     m_clrPath = GetCLRPath(m_dbgshim, m_processId);
+     if (m_clrPath.empty())
+         return E_INVALIDARG; // Unable to find libcoreclr.so
+diff --git a/src/metadata/modules.cpp b/src/metadata/modules.cpp
+index ee3f8c6..cac9b1a 100644
+--- a/src/metadata/modules.cpp
++++ b/src/metadata/modules.cpp
+@@ -477,6 +477,59 @@ HRESULT GetModuleId(ICorDebugModule *pModule, std::string &id)
+     return S_OK;
+ }
+ 
++// PS5 port: modules of a remote target have paths on that machine. NCDB_REMOTE_PATH_MAP="remote=local;..." maps
++// path prefixes to local folders that hold the same assemblies and their PDBs (e.g. the app's publish folder).
++static std::string TrimTrailingSlashes(std::string value)
++{
++    while (value.size() > 1 && value.back() == '/')
++        value.pop_back();
++    return value;
++}
++
++// The module path comes from the remote target: a path that climbs out of its folder is not looked up here.
++static bool HasParentSegment(const std::string &path)
++{
++    size_t at = 0;
++    while ((at = path.find("..", at)) != std::string::npos)
++    {
++        bool startsSegment = at == 0 || path[at - 1] == '/';
++        bool endsSegment = at + 2 == path.size() || path[at + 2] == '/';
++        if (startsSegment && endsSegment)
++            return true;
++        at += 2;
++    }
++    return false;
++}
++
++static std::string MapRemoteModulePath(const std::string &path)
++{
++    const char *map = getenv("NCDB_REMOTE_PATH_MAP");
++    if (map == nullptr)
++        return path;
++    if (HasParentSegment(path))
++        return std::string();
++    std::string rules(map);
++    size_t start = 0;
++    while (start < rules.size())
++    {
++        size_t end = rules.find(';', start);
++        if (end == std::string::npos)
++            end = rules.size();
++        std::string rule = rules.substr(start, end - start);
++        size_t eq = rule.find('=');
++        if (eq != std::string::npos && eq > 0)
++        {
++            std::string remote = TrimTrailingSlashes(rule.substr(0, eq));
++            std::string local = TrimTrailingSlashes(rule.substr(eq + 1));
++            if (path.compare(0, remote.size(), remote) == 0 &&
++                (path.size() == remote.size() || path[remote.size()] == '/'))
++                return local + path.substr(remote.size());
++        }
++        start = end + 1;
++    }
++    return path;
++}
++
+ static HRESULT LoadSymbols(IMetaDataImport *pMD, ICorDebugModule *pModule, VOID **ppSymbolReaderHandle)
+ {
+     HRESULT Status = S_OK;
+@@ -509,7 +562,7 @@ static HRESULT LoadSymbols(IMetaDataImport *pMD, ICorDebugModule *pModule, VOID
+     }
+ 
+     return Interop::LoadSymbolsForPortablePDB(
+-        GetModuleFileName(pModule),
++        MapRemoteModulePath(GetModuleFileName(pModule)),
+         isInMemory,
+         isInMemory, // isFileLayout
+         peBufAddress,
+diff --git a/src/metadata/modules_sources.cpp b/src/metadata/modules_sources.cpp
+index c37afe1..98df21d 100644
+--- a/src/metadata/modules_sources.cpp
++++ b/src/metadata/modules_sources.cpp
+@@ -2,6 +2,7 @@
+ // Distributed under the MIT License.
+ // See the LICENSE file in the project root for more information.
+ 
++#include <cctype>
+ #include <list>
+ #include <map>
+ #include <memory>
+@@ -646,9 +647,14 @@ HRESULT ModulesSources::ResolveRelativeSourceFileName(std::string &filename)
+             continue;
+ 
+         // Note, since assemblies could be built in different OSes, we could have different delimiters in source files paths.
+-        auto BinaryPredicate = [](const char& a, const char& b)
++        // PS5 port: sources built on Windows (drive-letter paths in the PDB) compare without case, as on Windows:
++        // e.g. VS Code sends "c:\\..." for a PDB path "C:\\...", and this debugger runs on Linux.
++        const std::string &candidate = m_sourceIndexToPath[pathIndex];
++        const bool windowsPath = candidate.size() > 2 && candidate[1] == ':' && (candidate[2] == '\\' || candidate[2] == '/');
++        auto BinaryPredicate = [windowsPath](const char& a, const char& b)
+         {
+             if ((a == '/' || a == '\\') && (b == '/' || b == '\\')) return true;
++            if (windowsPath) return std::tolower((unsigned char)a) == std::tolower((unsigned char)b);
+             return a == b;
+         };
+ 

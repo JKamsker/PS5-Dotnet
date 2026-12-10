@@ -1,11 +1,13 @@
 #!/bin/bash
-# NativeAOT publish for the PS5, in the container (port/dock.sh aot/publish.sh <name>; normally via
+# NativeAOT publish for the PS5, in the container (port/dock.sh aot/publish.sh <name> <project folder>; normally via
 # port/publish-aot.sh). Compiles /out/aot-src/<name> with ILC for freebsd-x64 against the PS5 runtime in /out/aot
 # (port/dock.sh build-aot.sh) and links one payload ELF: /out/apps/<name>-aot/<name>.elf (stripped), plus the app's
 # content files. The unstripped ELF, for llvm-symbolizer on crash reports, goes to /out/apps/<name>-aot-symbols/.
 set -euo pipefail
 name=$1
-src=/out/aot-src/$name
+# publish-aot.sh copies the project's parent folder; $2 is the project's folder in it.
+root=/out/aot-src/$name
+src=$root/$2
 out=/out/apps/$name-aot
 version=10.0.16
 proj=$(ls "$src"/*.csproj | head -1)
@@ -18,17 +20,21 @@ dotnet=/work/runtime/.dotnet/dotnet
 # The linker the targets call must be an executable path; /src is mounted from Windows without exec bits.
 install -m 755 /src/aot/ld.sh /tmp/ps5aot-ld
 
-rm -rf "$out" "$src/bin" "$src/obj"
+find "$root" -type d \( -name bin -o -name obj \) -prune -exec rm -rf {} +
+rm -rf "$out"
 "$dotnet" publish "$proj" -c Release -r linux-x64 -o "$out" \
     -p:PublishAot=true -p:_targetOS=freebsd \
     -p:IlcToolsPath=/work/ilc/$version/tools/ \
     -p:IlcSdkPath=/out/aot/lib/ -p:IlcFrameworkPath=/out/aot/framework/ -p:IlcFrameworkNativePath=/out/aot/lib/ \
     -p:CppCompilerAndLinker=/tmp/ps5aot-ld -p:StripSymbols=false \
     -p:CustomAfterMicrosoftCommonTargets=/src/aot/ps5aot.targets -p:IlcDehydrate=false \
-    "${@:2}"
+    "${@:3}"
 
-# The publish names the binary after the project; the payload is <name>.elf.
-bin="$out/$(basename "$proj" .csproj)"
+# The publish names the binary after the assembly (the project name unless AssemblyName says otherwise); the
+# payload is <name>.elf. Find it as the one ELF executable in the output.
+mapfile -t bins < <(find "$out" -maxdepth 1 -type f -perm -u+x ! -name '*.dbg' -exec sh -c 'head -c4 "$1" | grep -q ELF' _ {} \; -print)
+[ "${#bins[@]}" -eq 1 ] || { echo "expected one native binary in $out, found: ${bins[*]:-none}" >&2; exit 1; }
+bin=${bins[0]}
 symbols=/out/apps/$name-aot-symbols
 rm -rf "$symbols" && mkdir -p "$symbols"
 mv "$bin" "$symbols/$name.elf"

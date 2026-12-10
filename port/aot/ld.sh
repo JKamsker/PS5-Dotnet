@@ -32,11 +32,12 @@ trap 'rm -rf "$tmp"' EXIT
 printf 'const char ps5aot_config_path[] = "%s";\n' "${PS5AOT_CONFIG:?PS5AOT_CONFIG not set}" > "$tmp/config.c"
 /opt/ps5-wrap/ps5-clang -c -O2 "$tmp/config.c" -o "$tmp/config.o"
 
+# Same list as ps5host (hosts/ps5host/ps5syscalls.list in the synced runtime tree).
 wraps=()
-for s in openat mkdirat unlinkat fstatat link symlink mkfifo readlink futimens utimensat statfs fstatfs getfsstat \
-         pathconf dup; do
-    wraps+=("-Wl,--wrap=$s")
-done
+while read -r s; do
+    [[ "$s" =~ ^[a-z_0-9]+$ ]] && wraps+=("-Wl,--wrap=$s")
+done < /work/runtime/src/coreclr/hosts/ps5host/ps5syscalls.list
+[ "${#wraps[@]}" -gt 10 ] || { echo "ld.sh: syscall wrap list missing" >&2; exit 1; }
 
 "$cxx" -pie "${args[@]}" "$tmp/config.o" \
     "$lib/libps5aot.a" \

@@ -1,0 +1,39 @@
+{
+  "name": "ps5-dotnet-debug",
+  "displayName": "PS5 .NET debugger",
+  "description": "Debug .NET apps running on a PS5 (PS5-Dotnet): netcoredbg over the runtime's TCP debugger transport.",
+  "publisher": "ps5-dotnet",
+  "version": "0.1.0",
+  "license": "MIT",
+  "engines": { "vscode": "^1.80.0" },
+  "main": "./extension.js",
+  "activationEvents": ["onDebug"],
+  "contributes": {
+    "breakpoints": [{ "language": "csharp" }, { "language": "fsharp" }],
+    "debuggers": [
+      {
+        "type": "ps5-dotnet",
+        "label": "PS5 .NET",
+        "languages": ["csharp", "fsharp"],
+        "configurationAttributes": {
+          "attach": {
+            "required": ["project"],
+            "properties": {
+              "project": { "type": "string", "description": "The app's project folder or .csproj (run with port/ide.py run <project> --debug)." },
+              "port": { "type": "number", "default": 4711, "description": "The app's debugger port (--debug-port)." },
+              "justMyCode": { "type": "boolean", "default": true },
+              "repo": { "type": "string", "description": "The PS5-Dotnet checkout (holds port/ide.py). Default: the workspace folder." },
+              "python": { "type": "string", "default": "python" }
+            }
+          }
+        },
+        "configurationSnippets": [
+          {
+            "label": "PS5 .NET: attach",
+            "body": { "name": "PS5: debug", "type": "ps5-dotnet", "request": "attach", "project": "^\"\\${fileDirname}\"" }
+          }
+        ]
+      }
+    ]
+  }
+}

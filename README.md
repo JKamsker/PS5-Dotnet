@@ -191,8 +191,9 @@ The patch teaches the FreeBSD runtime about the PS5. Each change has a measured 
 - **Processes:** `Process.Start` can't spawn processes, and `Process.Threads` lists only the current thread.
 - **Rest mode:** a console woken over the LAN goes back to rest after about 5 minutes unless someone uses the
   controller, and the payload stops with it.
-- **Debugging:** there is no debugger and no dump. A native crash is logged with registers and a stack you can
-  symbolize.
+- **Debugging:** breakpoints, stepping, variables and expression evaluation work for JIT apps, through netcoredbg
+  on the PC over TCP ([docs/debugging.md](docs/debugging.md)). There are no dumps. A native crash is logged
+  with registers and a stack you can symbolize.
 - **Plugins:** code in collectible load contexts runs on the JIT, even from ReadyToRun images.
 - **NativeAOT:** no JIT, so no plugins, Roslyn or `Reflection.Emit`; one ELF per app.
 

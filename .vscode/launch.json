@@ -1,0 +1,22 @@
+{
+  // Debug .NET apps on the PS5. Needs, once: port/dock.sh debugger/build-dbi.sh, port/dock.sh
+  // debugger/build-netcoredbg.sh and python port/ide.py install-vscode (see docs/debugging.md).
+  // The task builds and starts the app with --debug: it waits before Main until the debugger attaches.
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "PS5: debug (project of the open file)",
+      "type": "ps5-dotnet",
+      "request": "attach",
+      "project": "${fileDirname}",
+      "preLaunchTask": "PS5: run for debugging",
+      "postDebugTask": "PS5: stop"
+    },
+    {
+      "name": "PS5: attach (app already started with --debug)",
+      "type": "ps5-dotnet",
+      "request": "attach",
+      "project": "${fileDirname}"
+    }
+  ]
+}

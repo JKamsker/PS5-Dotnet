@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json.schemastore.org/launchsettings.json",
+  "profiles": {
+    "web (this PC)": {
+      "commandName": "Project"
+    },
+    "PS5 (JIT)": {
+      "commandName": "Executable",
+      "executablePath": "python",
+      "commandLineArgs": "../../port/ide.py run .",
+      "workingDirectory": "$(ProjectDir)"
+    },
+    "PS5 (NativeAOT)": {
+      "commandName": "Executable",
+      "executablePath": "python",
+      "commandLineArgs": "../../port/ide.py run . --aot",
+      "workingDirectory": "$(ProjectDir)"
+    }
+  }
+}

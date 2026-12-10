@@ -9,13 +9,14 @@
       <!-- No GSSAPI on the PS5: Negotiate/Kerberos P/Invokes stay lazy and fail when used, as on the JIT host. -->
       <DirectPInvoke Remove="System.Net.Security.Native" />
       <NativeLibrary Remove="$(IlcFrameworkNativePath)libSystem.Net.Security.Native.a" />
-      <!-- The PS5 runtime uses emulated TLS (the payload SDK compiles with -femulated-tls). -->
-      <IlcArg Include="--noinlinetls" />
     </ItemGroup>
   </Target>
 
   <!-- The targets bake $(RuntimeIdentifier) (linux-x64 here) into RuntimeInformation.RuntimeIdentifier. -->
   <Target Name="Ps5AotRuntimeIdentifier" AfterTargets="WriteIlcRspFileForCompilation">
-    <Exec Command="sed -i 's/^--runtimeknob:RUNTIME_IDENTIFIER=.*/--runtimeknob:RUNTIME_IDENTIFIER=freebsd-x64/' &quot;$(NativeIntermediateOutputPath)%(ManagedBinary.Filename).ilc.rsp&quot;" />
+    <PropertyGroup>
+      <_Ps5AotRsp>$(NativeIntermediateOutputPath)%(ManagedBinary.Filename).ilc.rsp</_Ps5AotRsp>
+    </PropertyGroup>
+    <Exec Command="sed -i 's/^--runtimeknob:RUNTIME_IDENTIFIER=.*/--runtimeknob:RUNTIME_IDENTIFIER=freebsd-x64/' &quot;$(_Ps5AotRsp)&quot; &amp;&amp; grep -qx -- '--runtimeknob:RUNTIME_IDENTIFIER=freebsd-x64' &quot;$(_Ps5AotRsp)&quot;" />
   </Target>
 </Project>

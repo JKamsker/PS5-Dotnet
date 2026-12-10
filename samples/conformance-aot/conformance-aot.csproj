@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <!--
+    The conformance suite (../conformance) as a NativeAOT payload: port/publish-aot.sh samples/conformance-aot conformance.
+    Same sources, built with PS5_AOT: the groups that need a JIT (plugins, dynamic code, MVC/Razor/Blazor/SignalR) are
+    left out. Globalization (ICU) and OpenSSL are on, unlike the other AOT samples.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <UseAppHost>false</UseAppHost>
+    <AssemblyName>conformance</AssemblyName>
+    <RootNamespace>ConformanceWeb</RootNamespace>
+    <DefineConstants>$(DefineConstants);PS5_AOT</DefineConstants>
+    <PublishAot>true</PublishAot>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <EventSourceSupport>true</EventSourceSupport>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <EnableDefaultContentItems>false</EnableDefaultContentItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../conformance/Program.cs" />
+    <Compile Include="../conformance/Harness.cs" />
+    <Compile Include="../conformance/CrashTest.cs" />
+    <Compile Include="../conformance/StressChecks.cs" />
+    <Compile Include="../conformance/PerfChecks.cs" />
+    <Compile Include="../conformance/Web/WebSupport.cs" />
+    <Compile Include="AotChecks.cs" />
+    <!-- ps5aot_cxx_exception_selftest lives in the start code (libps5aot.a), linked into every AOT payload. -->
+    <DirectPInvoke Include="ps5aot" />
+  </ItemGroup>
+</Project>
