@@ -6,7 +6,8 @@ runtime change: [`port/README.md`](../port/README.md#what-the-patch-changes-and-
 
 ## Decisions
 
-1. **CoreCLR with the real JIT.** No Mono interpreter, no NativeAOT. JIT works in a plain payload.
+1. **CoreCLR with the real JIT.** No Mono interpreter. JIT works in a plain payload. NativeAOT came later as an
+additional way to publish, built from the same patched source ([nativeaot.md](nativeaot.md)).
 2. **Run as a payload first** (elfldr / Payload Manager), not as a native title. ASP.NET Core fits in the payload
    memory budget. A title host (12 GiB of direct memory) is a later option for big-memory workloads. It needs the
    GC on direct memory and a different sandbox (see below).
@@ -32,6 +33,8 @@ runtime change: [`port/README.md`](../port/README.md#what-the-patch-changes-and-
 | Threads | Default pthread stack is **64 KiB** (main thread 2 MiB); bounds via `pthread_attr_get_np` are correct | Runtime default stack 1.5 MiB |
 | Files | `F_DUPFD_CLOEXEC` → EOPNOTSUPP; no inotify; `msync(MS_INVALIDATE)` → EBUSY | `dup` + `FD_CLOEXEC`; inotify emulated by polling; `msync` retried without `MS_INVALIDATE` |
 | libc | The SDK's `libc.a` implements ~230 functions (`openat`, `mkdirat`, `readlink`, `statfs`, `futimens`, `mkfifo`, ...) as bare `syscall` stubs that ignore the carry flag: a failure returns the error number as the result, errno untouched (`openat` → "fd 2") | The host links error-checking versions of the 15 the runtime uses (`-Wl,--wrap`, `ps5syscalls.c`) |
+| libc | `clock_nanosleep` (syscall 244) returns ENOSYS at once, relative or absolute (`samples/aotprobe`); `nanosleep` works | NativeAOT `PalSleep` uses `nanosleep` against a monotonic deadline |
+| TLS | `thread_local` destructors (libc++abi's emulated-TLS fallback) don't run at thread exit; pthread key destructors do | NativeAOT detects thread exit with a pthread key, as on Linux |
 | IPC | AF_UNIX sockets bind on `/system_tmp` (tmpfs), not on `/data` (EOPNOTSUPP); no robust or process-shared pthread mutexes | Named pipes in `/system_tmp/dotnet-pipes` |
 | Process | `KERN_PROC_PROC` works, `KERN_PROC_ALL`/`PATHNAME`/`INC_THREAD` don't; kernel `kinfo_proc` is 1096 bytes (SDK 1088); no `net.inet.*.pcblist` | Process info via `KERN_PROC_PROC`/`KERN_PROC_PID`, stride from `ki_structsize` |
 | Environment | No `/tmp`, `/etc` (hosts, resolv.conf, localtime, ssl), `/usr/share/zoneinfo`, `HOME`, host name; `dlopen("libc…")` fails but `dlopen(NULL)` resolves libkernel exports | Host sets TMPDIR/HOME/TZDIR/TZ/LANG/SSL_CERT_FILE/ICU_DATA/HOSTNAME; data uploaded by `deploy.py data`; libc P/Invokes via `dlopen(NULL)` |

@@ -203,10 +203,10 @@ index 4be3bbe8b..ba5753909 100644
  endif()
 diff --git a/src/coreclr/hosts/ps5host/CMakeLists.txt b/src/coreclr/hosts/ps5host/CMakeLists.txt
 new file mode 100644
-index 000000000..cada037a5
+index 000000000..29131bbcd
 --- /dev/null
 +++ b/src/coreclr/hosts/ps5host/CMakeLists.txt
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,49 @@
 +# PS5 payload host: one static ELF with the runtime, the JIT and the native library shims.
 +project(ps5host)
 +
@@ -251,6 +251,11 @@ index 000000000..cada037a5
 +endforeach()
 +
 +install_clr(TARGETS ps5host DESTINATIONS . COMPONENT runtime)
++
++# Start code for NativeAOT apps (port/publish-aot.sh): the same config, output, crash reporting and platform
++# defaults, linked into each app's own ELF in front of the NativeAOT bootstrapper.
++add_library(ps5aot STATIC ps5host.cpp ps5env.cpp crashreport.cpp ps5compat.c ps5syscalls.c)
++target_compile_definitions(ps5aot PRIVATE PS5_NATIVEAOT)
 diff --git a/src/coreclr/hosts/ps5host/componentdeps.cpp b/src/coreclr/hosts/ps5host/componentdeps.cpp
 new file mode 100644
 index 000000000..cc9602954
@@ -1244,10 +1249,10 @@ index 000000000..a8db3e797
 +bool PathExists(const std::string& path);
 diff --git a/src/coreclr/hosts/ps5host/ps5host.cpp b/src/coreclr/hosts/ps5host/ps5host.cpp
 new file mode 100644
-index 000000000..751832964
+index 000000000..354ac1e46
 --- /dev/null
 +++ b/src/coreclr/hosts/ps5host/ps5host.cpp
-@@ -0,0 +1,436 @@
+@@ -0,0 +1,561 @@
 +// Licensed to the .NET Foundation under one or more agreements.
 +// The .NET Foundation licenses this file to you under the MIT license.
 +
@@ -1273,6 +1278,10 @@ index 000000000..751832964
 +//   prop.NAME=value                          extra runtime property (AppContext switch)
 +//   arg=...                                  argument passed to Main (repeatable)
 +//
++// Built with PS5_NATIVEAOT (library ps5aot), this is the start code of a NativeAOT app instead: the config path is
++// baked into the app (ps5aot_config_path, written by port/publish-aot.sh), app= is optional (the app's folder is the
++// config's folder), and framework=, prop.X and the runtime properties do not apply (ILC bakes them in).
++//
 +// Then <config>.<flavor>.conf (e.g. /data/dotnet/ps5host.release.conf), if present, is read on top: one config folder
 +// can serve a Checked and a Release host, e.g. with framework=/data/dotnet/release:/data/dotnet/shared for the
 +// Release CoreLib (the first folder that has an assembly wins).
@@ -1293,19 +1302,30 @@ index 000000000..751832964
 +#include <string>
 +#include <vector>
 +
-+#include "componentdeps.h"
 +#include "crashreport.h"
-+#include "coreclrhost.h"
 +#include "ps5env.h"
++
++#if defined(PS5_NATIVEAOT)
++extern "C" const char ps5aot_config_path[];
++extern "C" int __ps5_nativeaot_main(int argc, char* argv[]);
++#include <pthread.h>
++#else
++#include "componentdeps.h"
++#include "coreclrhost.h"
 +#include "runtimeconfig.h"
 +
 +extern "C" const void* SystemResolveDllImport(const char* name);
 +extern "C" const void* CompressionResolveDllImport(const char* name);
 +extern "C" const void* CryptoResolveDllImport(const char* name);
++#endif
 +
 +namespace
 +{
++#if defined(PS5_NATIVEAOT)
++    const char* const kDefaultConfig = ps5aot_config_path;
++#else
 +    const char kDefaultConfig[] = "/data/dotnet/ps5host.conf";
++#endif
 +#if defined(BUILDENV_CHECKED)
 +    const char kFlavor[] = "checked";
 +#elif defined(_DEBUG)
@@ -1382,6 +1402,16 @@ index 000000000..751832964
 +            else if (key.compare(0, 5, "prop.") == 0) cfg.props.emplace_back(key.substr(5), value);
 +        }
 +        fclose(f);
++#if defined(PS5_NATIVEAOT)
++        // The app is this ELF; its folder (content root, AppContext.BaseDirectory) is the config's folder.
++        if (cfg.app.empty())
++        {
++            cfg.app = path;
++            size_t dot = cfg.app.rfind(".conf");
++            if (dot != std::string::npos && dot + 5 == cfg.app.size())
++                cfg.app.erase(dot);
++        }
++#endif
 +        if (cfg.app.empty())
 +        {
 +            error = "config has no app= line";
@@ -1474,6 +1504,7 @@ index 000000000..751832964
 +        setvbuf(stderr, nullptr, _IONBF, 0);
 +    }
 +
++#if !defined(PS5_NATIVEAOT)
 +    bool EndsWith(const char* s, const char* suffix)
 +    {
 +        size_t ls = strlen(s), lx = strlen(suffix);
@@ -1529,6 +1560,8 @@ index 000000000..751832964
 +        return buf;
 +    }
 +
++#endif // !PS5_NATIVEAOT
++
 +    // Milliseconds on CLOCK_MONOTONIC. Environment.TickCount64 reads CLOCK_MONOTONIC_COARSE: same base, coarser ticks.
 +    long long MonotonicMs()
 +    {
@@ -1540,6 +1573,102 @@ index 000000000..751832964
 +    // When main started, for the startup times in the log.
 +    long long g_startMs = 0;
 +
++#if defined(PS5_NATIVEAOT)
++    std::string HexEnv(unsigned long long v)
++    {
++        char buf[32];
++        snprintf(buf, sizeof(buf), "%llx", v); // GC settings in the environment are hex without a prefix
++        return buf;
++    }
++
++    // Managed Main runs on a thread of its own: the stack size is then ours to choose (the loader's main thread has
++    // whatever the payload loader gave it), and it is an ordinary pthread, which the GC suspends with pthread_kill.
++    constexpr size_t kMainThreadStackBytes = 16u << 20;
++
++    struct MainArgs
++    {
++        int argc;
++        char** argv;
++        int exitCode;
++    };
++
++    void* MainThread(void* p)
++    {
++        MainArgs* args = static_cast<MainArgs*>(p);
++        args->exitCode = __ps5_nativeaot_main(args->argc, args->argv);
++        return nullptr;
++    }
++
++    int RunOnRuntimeThread(int argc, char** argv)
++    {
++        MainArgs args = {argc, argv, -1};
++        pthread_attr_t attr;
++        int rc = pthread_attr_init(&attr);
++        if (rc == 0)
++        {
++            rc = pthread_attr_setstacksize(&attr, kMainThreadStackBytes);
++            pthread_t thread;
++            if (rc == 0)
++                rc = pthread_create(&thread, &attr, MainThread, &args);
++            pthread_attr_destroy(&attr);
++            if (rc == 0)
++            {
++                pthread_join(thread, nullptr);
++                return args.exitCode;
++            }
++        }
++        printf("ps5host: could not start the managed main thread (error %d)\n", rc);
++        return 1;
++    }
++
++    int Run(const Config& cfg)
++    {
++        std::string appDir = cfg.app.substr(0, cfg.app.rfind('/'));
++        if (chdir(appDir.c_str()) != 0)
++            printf("ps5host: chdir(%s) failed: %s\n", appDir.c_str(), strerror(errno));
++
++        // minipal_getexepath: AppContext.BaseDirectory is the folder of this path.
++        setenv("DOTNET_PS5_MEMORY_MB", std::to_string(cfg.memoryMb).c_str(), 1);
++        setenv("DOTNET_PS5_EXE_PATH", cfg.app.c_str(), 1);
++        unsigned long regionRangeMb = cfg.gcRegionRangeMb != 0 ? cfg.gcRegionRangeMb : 2 * cfg.heapHardLimitMb;
++        setenv("DOTNET_GCHeapHardLimit", HexEnv((unsigned long long)cfg.heapHardLimitMb * 1024 * 1024).c_str(), 0);
++        setenv("DOTNET_GCRegionRange", HexEnv((unsigned long long)regionRangeMb * 1024 * 1024).c_str(), 0);
++        setenv("DOTNET_hostBuilder__reloadConfigOnChange", "false", 0);
++        for (const auto& kv : cfg.env)
++            setenv(kv.first.c_str(), kv.second.c_str(), 1);
++
++        PlatformSettings platform;
++        platform.root = cfg.framework.substr(0, cfg.framework.rfind('/')); // default /data/dotnet
++        platform.tmpDir = cfg.tmpDir;
++        platform.timeZone = cfg.timeZone;
++        platform.culture = cfg.culture;
++        platform.hostName = cfg.hostName;
++        std::vector<std::string> platformLog;
++        ApplyPlatformDefaults(platform, platformLog);
++        for (const std::string& line : platformLog)
++            printf("ps5host: %s\n", line.c_str());
++        const char* icuData = getenv("ICU_DATA");
++        if (icuData == nullptr || icuData[0] == '\0')
++        {
++            setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1", 0);
++            printf("ps5host: no ICU data (<root>/icu): globalization-invariant mode\n");
++        }
++        if (!cfg.props.empty())
++            printf("ps5host: prop.* ignored: a NativeAOT app has its runtime properties compiled in\n");
++
++        printf("ps5host: nativeaot app=%s memory=%lu MiB heap_hard_limit=%lu MiB region_range=%lu MiB\n",
++               cfg.app.c_str(), cfg.memoryMb, cfg.heapHardLimitMb, regionRangeMb);
++        std::vector<char*> argv;
++        argv.push_back(const_cast<char*>(cfg.app.c_str()));
++        for (const std::string& a : cfg.args)
++            argv.push_back(const_cast<char*>(a.c_str()));
++        argv.push_back(nullptr);
++        int exitCode = RunOnRuntimeThread((int)argv.size() - 1, argv.data());
++        printf("ps5host: exit code %d after %lld ms\n", exitCode, MonotonicMs() - g_startMs);
++        fflush(stdout);
++        return exitCode;
++    }
++#else
 +    int Run(const Config& cfg)
 +    {
 +        std::string appDir = cfg.app.substr(0, cfg.app.rfind('/'));
@@ -1648,6 +1777,7 @@ index 000000000..751832964
 +        printf("ps5host: exit code %u (latched %d), shutdown 0x%08x\n", exitCode, latchedExitCode, (unsigned)hr);
 +        return (int)exitCode;
 +    }
++#endif // PS5_NATIVEAOT
 +}
 +
 +int main(int argc, char** argv)
@@ -1955,6 +2085,202 @@ index 205a2cac7..5d7222297 100644
      if (pStart != pStartCode)
      {
          munmap(pStart, templateSize * 2);
+diff --git a/src/coreclr/nativeaot/Bootstrap/main.cpp b/src/coreclr/nativeaot/Bootstrap/main.cpp
+index 0fc322e2e..1ed1b380f 100644
+--- a/src/coreclr/nativeaot/Bootstrap/main.cpp
++++ b/src/coreclr/nativeaot/Bootstrap/main.cpp
+@@ -222,6 +222,10 @@ static int InitializeRuntime()
+ 
+ #if defined(_WIN32)
+ int __cdecl wmain(int argc, wchar_t* argv[])
++#elif defined(TARGET_PS5)
++// PS5 payload: the start code in hosts/ps5host (built with PS5_NATIVEAOT) owns main, sets up the payload's
++// environment, output and crash reporting, then calls this.
++extern "C" int __ps5_nativeaot_main(int argc, char* argv[])
+ #else
+ int main(int argc, char* argv[])
+ #endif
+diff --git a/src/coreclr/nativeaot/Runtime/CMakeLists.txt b/src/coreclr/nativeaot/Runtime/CMakeLists.txt
+index 5abe50f9f..4758cfd50 100644
+--- a/src/coreclr/nativeaot/Runtime/CMakeLists.txt
++++ b/src/coreclr/nativeaot/Runtime/CMakeLists.txt
+@@ -162,6 +162,16 @@ else()
+     add_definitions(-DPT_GNU_EH_FRAME=PT_EH_FRAME)
+   endif()
+ 
++  if(CLR_CMAKE_TARGET_PS5)
++    # A PS5 payload is not known to the dynamic loader (no dl_iterate_phdr entry, no PT_GNU_EH_FRAME): find the
++    # unwind tables through the __eh_frame_start/__eh_frame_hdr_start symbols of the payload SDK's linker script.
++    add_definitions(-D_LIBUNWIND_IS_BAREMETAL)
++    # The payload SDK links its own libunwind (for libc++abi). Both copies instantiate the same libunwind:: templates
++    # (CFI_Parser, UnwindCursor, DwarfFDECache), and the linker keeps one of each, built with the other copy's
++    # configuration: give ours its own namespace.
++    add_definitions(-Dlibunwind=nativeaot_libunwind)
++  endif()
++
+   list(APPEND COMMON_RUNTIME_SOURCES
+     unix/PalUnix.cpp
+     unix/PalCreateDump.cpp
+diff --git a/src/coreclr/nativeaot/Runtime/RhConfig.cpp b/src/coreclr/nativeaot/Runtime/RhConfig.cpp
+index 5be922613..6f6496e96 100644
+--- a/src/coreclr/nativeaot/Runtime/RhConfig.cpp
++++ b/src/coreclr/nativeaot/Runtime/RhConfig.cpp
+@@ -273,7 +273,12 @@ size_t GetDefaultStackSizeSetting()
+         }
+     }
+ 
++#if defined(TARGET_PS5)
++    // The PS5 libc's default thread stack is 64 KiB, too small for the GC and most managed code.
++    return 0x180000; // 1.5 MiB, as on Apple platforms
++#else
+     return 0;
++#endif
+ }
+ 
+ #endif
+diff --git a/src/coreclr/nativeaot/Runtime/unix/NativeContext.cpp b/src/coreclr/nativeaot/Runtime/unix/NativeContext.cpp
+index d1a6b3000..68a3c6e86 100644
+--- a/src/coreclr/nativeaot/Runtime/unix/NativeContext.cpp
++++ b/src/coreclr/nativeaot/Runtime/unix/NativeContext.cpp
+@@ -463,23 +463,29 @@
+ #else
+ 
+ // For FreeBSD, as found in x86/ucontext.h
+-#define MCREG_Rip(mc)       ((mc).mc_rip)
+-#define MCREG_Rsp(mc)       ((mc).mc_rsp)
+-#define MCREG_Rax(mc)       ((mc).mc_rax)
+-#define MCREG_Rbx(mc)       ((mc).mc_rbx)
+-#define MCREG_Rcx(mc)       ((mc).mc_rcx)
+-#define MCREG_Rdx(mc)       ((mc).mc_rdx)
+-#define MCREG_Rsi(mc)       ((mc).mc_rsi)
+-#define MCREG_Rdi(mc)       ((mc).mc_rdi)
+-#define MCREG_Rbp(mc)       ((mc).mc_rbp)
+-#define MCREG_R8(mc)        ((mc).mc_r8)
+-#define MCREG_R9(mc)        ((mc).mc_r9)
+-#define MCREG_R10(mc)       ((mc).mc_r10)
+-#define MCREG_R11(mc)       ((mc).mc_r11)
+-#define MCREG_R12(mc)       ((mc).mc_r12)
+-#define MCREG_R13(mc)       ((mc).mc_r13)
+-#define MCREG_R14(mc)       ((mc).mc_r14)
+-#define MCREG_R15(mc)       ((mc).mc_r15)
++#if defined(TARGET_PS5)
++// PS5 kernel: the signal mcontext sits 0x30 bytes further on than in FreeBSD 11 (measured, native/probes/ctxprobe2).
++#define NATIVE_MCONTEXT(mc) (*(mcontext_t*)((char*)&(mc) + 0x30))
++#else
++#define NATIVE_MCONTEXT(mc) (mc)
++#endif
++#define MCREG_Rip(mc)       (NATIVE_MCONTEXT(mc).mc_rip)
++#define MCREG_Rsp(mc)       (NATIVE_MCONTEXT(mc).mc_rsp)
++#define MCREG_Rax(mc)       (NATIVE_MCONTEXT(mc).mc_rax)
++#define MCREG_Rbx(mc)       (NATIVE_MCONTEXT(mc).mc_rbx)
++#define MCREG_Rcx(mc)       (NATIVE_MCONTEXT(mc).mc_rcx)
++#define MCREG_Rdx(mc)       (NATIVE_MCONTEXT(mc).mc_rdx)
++#define MCREG_Rsi(mc)       (NATIVE_MCONTEXT(mc).mc_rsi)
++#define MCREG_Rdi(mc)       (NATIVE_MCONTEXT(mc).mc_rdi)
++#define MCREG_Rbp(mc)       (NATIVE_MCONTEXT(mc).mc_rbp)
++#define MCREG_R8(mc)        (NATIVE_MCONTEXT(mc).mc_r8)
++#define MCREG_R9(mc)        (NATIVE_MCONTEXT(mc).mc_r9)
++#define MCREG_R10(mc)       (NATIVE_MCONTEXT(mc).mc_r10)
++#define MCREG_R11(mc)       (NATIVE_MCONTEXT(mc).mc_r11)
++#define MCREG_R12(mc)       (NATIVE_MCONTEXT(mc).mc_r12)
++#define MCREG_R13(mc)       (NATIVE_MCONTEXT(mc).mc_r13)
++#define MCREG_R14(mc)       (NATIVE_MCONTEXT(mc).mc_r14)
++#define MCREG_R15(mc)       (NATIVE_MCONTEXT(mc).mc_r15)
+ 
+ #endif
+ 
+diff --git a/src/coreclr/nativeaot/Runtime/unix/PalUnix.cpp b/src/coreclr/nativeaot/Runtime/unix/PalUnix.cpp
+index d06e58d6e..57e5a6817 100644
+--- a/src/coreclr/nativeaot/Runtime/unix/PalUnix.cpp
++++ b/src/coreclr/nativeaot/Runtime/unix/PalUnix.cpp
+@@ -29,6 +29,7 @@
+ 
+ #include <unistd.h>
+ #include <minipal/cpucount.h>
++#include <minipal/ps5.h>
+ #include <sched.h>
+ #include <sys/mman.h>
+ #include <sys/types.h>
+@@ -454,7 +455,12 @@ void InitializeCurrentProcessCpuCount()
+     }
+     else
+     {
+-#if HAVE_SCHED_GETAFFINITY
++#if defined(TARGET_PS5)
++        // Payloads may run on only a subset of the 16 CPUs (e.g. 0xea00).
++        count = (uint32_t)__builtin_popcountll(minipal_ps5_affinity_mask());
++        if (count == 0)
++            count = GCToOSInterface::GetTotalProcessorCount();
++#elif HAVE_SCHED_GETAFFINITY
+ 
+         int configuredCpuCount = minipal_get_cpu_max_possible_count();
+         if (configuredCpuCount == -1)
+@@ -522,7 +528,7 @@ uint32_t PalGetOsPageSize()
+     return g_RhPageSize;
+ }
+ 
+-#if defined(TARGET_LINUX) || defined(TARGET_ANDROID)
++#if defined(TARGET_LINUX) || defined(TARGET_ANDROID) || defined(TARGET_PS5)
+ static pthread_key_t key;
+ #endif
+ 
+@@ -568,7 +574,7 @@ bool PalInit()
+     }
+ #endif
+ 
+-#if defined(TARGET_LINUX) || defined(TARGET_ANDROID)
++#if defined(TARGET_LINUX) || defined(TARGET_ANDROID) || defined(TARGET_PS5)
+     if (pthread_key_create(&key, RuntimeThreadShutdown) != 0)
+     {
+         return false;
+@@ -578,7 +584,9 @@ bool PalInit()
+     return true;
+ }
+ 
+-#if !defined(TARGET_LINUX) && !defined(TARGET_ANDROID)
++// PS5: thread_local destructors go through libc++abi's emulated-TLS fallback and did not run at thread exit
++// (Thread.Join never returned); a pthread key destructor, as on Linux, does.
++#if !defined(TARGET_LINUX) && !defined(TARGET_ANDROID) && !defined(TARGET_PS5)
+ struct TlsDestructionMonitor
+ {
+     void* m_thread = nullptr;
+@@ -624,7 +632,7 @@ FCIMPLEND
+ //  thread        - thread to attach
+ void PalAttachThread(void* thread)
+ {
+-#if defined(TARGET_LINUX) || defined(TARGET_ANDROID)
++#if defined(TARGET_LINUX) || defined(TARGET_ANDROID) || defined(TARGET_PS5)
+     if (pthread_setspecific(key, thread) != 0)
+     {
+         _ASSERTE(!"pthread_setspecific failed");
+@@ -716,7 +724,26 @@ UInt32_BOOL PalMarkThunksAsValidCallTargets(
+ 
+ void PalSleep(uint32_t milliseconds)
+ {
+-#if HAVE_CLOCK_NANOSLEEP
++#if defined(TARGET_PS5)
++    // The SDK's clock_nanosleep is a bare stub for syscall 244, and the PS5 kernel answers it with ENOSYS at once
++    // (samples/aotprobe), so the loop below would not sleep at all. nanosleep works: sleep relative to a monotonic
++    // deadline instead.
++    timespec endTime;
++    clock_gettime(CLOCK_MONOTONIC, &endTime);
++    TimeSpecAdd(&endTime, milliseconds);
++    for (;;)
++    {
++        timespec now;
++        clock_gettime(CLOCK_MONOTONIC, &now);
++        long long remainingNs = (long long)(endTime.tv_sec - now.tv_sec) * tccSecondsToNanoSeconds + (endTime.tv_nsec - now.tv_nsec);
++        if (remainingNs <= 0)
++            break;
++        timespec requested;
++        requested.tv_sec = (time_t)(remainingNs / tccSecondsToNanoSeconds);
++        requested.tv_nsec = (long)(remainingNs % tccSecondsToNanoSeconds);
++        nanosleep(&requested, NULL);
++    }
++#elif HAVE_CLOCK_NANOSLEEP
+     timespec endTime;
+     clock_gettime(CLOCK_MONOTONIC, &endTime);
+     TimeSpecAdd(&endTime, milliseconds);
 diff --git a/src/coreclr/pal/inc/unixasmmacrosamd64.inc b/src/coreclr/pal/inc/unixasmmacrosamd64.inc
 index 1d3d11c7d..69355bc13 100644
 --- a/src/coreclr/pal/inc/unixasmmacrosamd64.inc

@@ -18,6 +18,11 @@ Usage (from Git Bash: prefix with MSYS_NO_PATHCONV=1):
                                                   elfldr is not running, uploaded to the Payload Manager folder and
                                                   started with loadpayload.
   python port/deploy.py kill [pid]                stop ps5host via the Payload Manager (default: pid of the last run)
+  python port/deploy.py aot <dir> <name> [k=v ...] NativeAOT app from port/publish-aot.sh: its files (except the ELF)
+                                                  -> /data/dotnet/aot/<name>, config <name>.conf there (k=v lines
+                                                  added, e.g. env.RUN_SECONDS=60)
+  python port/deploy.py run-aot <name> [seconds]  start out/apps/<name>-aot/<name>.elf and stream its log, like
+                                                  run (Payload Manager folder: <name>.elf)
 
 Uploads go through the Web File Manager payload (:8888, client in wfm.py), which it loads via Payload Manager and
 stops again. PS5_HOST overrides the console address (default 10.0.0.148).
@@ -167,6 +172,21 @@ def cmd_conf(name, *pairs):
     write_remote_text(f"{REMOTE_ROOT}/ps5host.release.conf", f"framework={REMOTE_ROOT}/release{suffix}:{framework}\n")
 
 
+def cmd_aot(local_dir, name, *pairs):
+    remote = f"{REMOTE_ROOT}/aot/{name}"
+    ensure_dir(remote)
+    existing = remote_listing(remote) or {}
+    for n in sorted(os.listdir(local_dir)):
+        p = os.path.join(local_dir, n)
+        if os.path.isdir(p):
+            upload_dir(p, f"{remote}/{n}")
+        elif not n.endswith(".elf") and (FORCE or not is_current(p, existing.get(n))):
+            put_with_retry(p, remote)
+    # The app reads this path (baked in by port/aot/publish.sh); the keys are ps5host's.
+    lines = [f"log_listen={LOG_PORT}", "log_wait_s=20", f"log_file={REMOTE_ROOT}/logs/{name}-aot.log"]
+    write_remote_text(f"{remote}/{name}.conf", "\n".join(lines + list(pairs)) + "\n")
+
+
 def launch(elf_path):
     """Sends the ELF to elfldr :9021; if nothing listens there, starts it through the Payload Manager instead."""
     elf = open(elf_path, "rb").read()
@@ -191,8 +211,8 @@ def launch(elf_path):
     print(f"sent {name} ({len(elf)} bytes) to elfldr")
 
 
-def cmd_run(seconds="120"):
-    launch(os.path.join(ROOT, "out", ELF_NAME))
+def cmd_run(seconds="120", elf_path=os.path.join(ROOT, "out", ELF_NAME)):
+    launch(elf_path)
     deadline = time.time() + 30
     while True:
         try:
@@ -244,6 +264,8 @@ def main(argv):
         return cmd_run(*args)
     if cmd == "kill":
         return cmd_kill(*args)
+    if cmd == "run-aot":
+        return cmd_run(*args[1:2], elf_path=os.path.join(ROOT, "out", "apps", f"{args[0]}-aot", f"{args[0]}.elf"))
     wfm_start()
     try:
         if cmd == "framework":
@@ -268,6 +290,8 @@ def main(argv):
             upload_dir(args[0], f"{REMOTE_ROOT}/apps/{args[1]}", force=True, force_subdirs=False)
         elif cmd == "conf":
             cmd_conf(*args)
+        elif cmd == "aot":
+            cmd_aot(*args)
         else:
             raise SystemExit(__doc__)
     finally:

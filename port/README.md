@@ -1,7 +1,8 @@
 # The CoreCLR port
 
 **Status (2026-12-10):** .NET 10.0.16 runs on the PS5 as an ordinary payload, with CoreCLR and the JIT, as a
-Checked or a Release runtime.
+Checked or a Release runtime. Apps can also be published with NativeAOT as their own payload ELF
+([docs/nativeaot.md](../docs/nativeaot.md)): `samples/hello` and the ASP.NET Core `samples/web` run that way.
 - `samples/hello` passes every step: JIT, LINQ, managed exceptions, hardware faults turned into
   NullReferenceException and DivideByZeroException, GC, threads, async, file IO and TCP.
 - `samples/web` (ASP.NET Core minimal APIs on Kestrel) serves requests to the LAN. It shuts down cleanly with
@@ -28,7 +29,7 @@ Checked or a Release runtime.
 | Path | What |
 |---|---|
 | `runtime/` | `dotnet/runtime` at tag `v10.0.16` (e90aefe1c), with the PS5 changes applied (not committed) |
-| `patches/dotnet-runtime-v10.0.16-ps5.patch` | All runtime changes as one patch (59 files, new files included) |
+| `patches/dotnet-runtime-v10.0.16-ps5.patch` | All runtime changes as one patch (64 files, new files included) |
 | `build-env/` | Docker image `ps5-dotnet-port`: Ubuntu 24.04, clang/lld/cmake, ps5-payload-sdk v0.45, ICU headers, `ps5-clang` wrapper |
 | `thirdparty/openssl/`, `thirdparty/icu/` | Static OpenSSL 3.5.10 and ICU 77.1 for the payload (`build.sh`, link test, notes). Output in the build volume under `/work/thirdparty` |
 | `stage-data.sh` | Stage the data a payload lacks into `../out/dotnet`: `zoneinfo/`, `ssl/cert.pem` (Mozilla CA bundle), `icu/icudt77l.dat` |
@@ -42,6 +43,7 @@ Checked or a Release runtime.
 | `tests/` | Host unit tests that run on the PC: `port/dock.sh tests/run-host-tests.sh` (component dependency resolution, runtimeconfig reader) |
 | `run-suite.sh` | One full conformance run on the console plus a LAN load test from the PC: `port/run-suite.sh release 20` |
 | `soak.sh` | Long run of `samples/web` under LAN load, sampling `/info` once a minute: `port/soak.sh release 30` |
+| `build-aot.sh`, `publish-aot.sh`, `aot/` | NativeAOT: runtime libraries and ILCompiler into `../out/aot`; publish a project as one payload ELF (`aot/ld.sh` links it, `aot/ps5aot.targets` hooks the publish). See [docs/nativeaot.md](../docs/nativeaot.md) |
 | `app-swap-demo.sh` | Update an app by replacing only its files: builds `samples/web` as app-v1, then app-v2, and prints `GET /version` after each |
 
 ## Build from scratch
@@ -152,6 +154,8 @@ The host also sets these unless the config sets them with `env.`: `HOME=<root>/h
 ## What the patch changes, and why
 
 Most of these were found by running on the console. The probe results are in `../ps5-dotnet-viability.md`.
+The NativeAOT runtime's changes (`src/coreclr/nativeaot`, `PS5_NATIVEAOT` in the host) are listed in
+[docs/nativeaot.md](../docs/nativeaot.md#runtime-changes-for-nativeaot).
 
 **Build system.** `CLR_PS5=1` together with `PS5_PAYLOAD_SDK` selects a FreeBSD cross build. That build uses the
 SDK compiler through `/opt/ps5-wrap/ps5-clang` and defines `TARGET_PS5`, `FEATURE_EMULATED_TLS`, `_WITH_GETLINE`

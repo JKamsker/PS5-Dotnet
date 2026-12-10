@@ -20,7 +20,7 @@ static void Step(string name, Func<string> test)
 Console.WriteLine($"Hello from .NET {Environment.Version} on {RuntimeInformation.OSDescription} ({RuntimeInformation.RuntimeIdentifier})");
 Console.WriteLine($"ProcessorCount={Environment.ProcessorCount} 64bit={Environment.Is64BitProcess} PageSize={Environment.SystemPageSize}");
 
-Step("JIT loop", () => { long s = 0; for (int i = 0; i < 50_000_000; i++) s += i ^ (i >> 3); return s.ToString(); });
+Step("compiled loop", () => { long s = 0; for (int i = 0; i < 50_000_000; i++) s += i ^ (i >> 3); return s.ToString(); });
 Step("LINQ + generics", () => Enumerable.Range(1, 1000).Where(i => i % 7 == 0).Select(i => i * i).Sum().ToString());
 Step("managed exception", () => { try { throw new InvalidOperationException("boom"); } catch (InvalidOperationException e) { return "caught " + e.Message; } });
 Step("NullReferenceException (hardware fault)", () => { try { string? s = null; return s!.Length.ToString(); } catch (NullReferenceException) { return "caught NRE"; } });
@@ -38,7 +38,7 @@ Step("async/await + Task.Delay", () => Task.Run(async () => { await Task.Delay(5
 Step("file IO", () =>
 {
     var path = Path.Combine(AppContext.BaseDirectory, "hello-test.txt");
-    File.WriteAllText(path, "written by CoreCLR on PS5");
+    File.WriteAllText(path, "written by .NET on PS5");
     var text = File.ReadAllText(path);
     File.Delete(path);
     return text;
