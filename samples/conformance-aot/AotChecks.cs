@@ -16,10 +16,11 @@ static class AotChecks
             int r = Native.ps5aot_cxx_exception_selftest(5);
             return r == 5 ? "caught" : throw new InvalidOperationException($"self-test returned {r}");
         });
-        Check("fork: the child exits, the parent waits (ps5syscalls.c wrapper)", () =>
+        Check("fork is refused before the kernel (ps5syscalls.c: forking took the console offline)", () =>
         {
-            int r = Native.ps5aot_fork_selftest(7);
-            return r == 7 ? "child exit status 7" : throw new InvalidOperationException($"self-test returned {r}");
+            const int ENOSYS = 78; // FreeBSD
+            int r = Native.ps5aot_fork_selftest();
+            return r == -ENOSYS ? "ENOSYS" : throw new InvalidOperationException($"self-test returned {r}");
         });
         Check("Thread.Join after the thread ends", () =>
         {
@@ -66,6 +67,6 @@ static class AotChecks
         internal static extern int ps5aot_cxx_exception_selftest(int depth);
 
         [DllImport("ps5aot")]
-        internal static extern int ps5aot_fork_selftest(int childExitCode);
+        internal static extern int ps5aot_fork_selftest();
     }
 }

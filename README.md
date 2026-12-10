@@ -40,7 +40,7 @@ Hello from ASP.NET Core on .NET 10.0.16, running on a PS5 (FreeBSD 0.0-prototype
 
 ## What works
 
-[`samples/conformance`](samples/conformance) runs 160 checks on the console, from crypto to Blazor. All pass
+[`samples/conformance`](samples/conformance) runs 161 checks on the console, from crypto to Blazor. All pass
 except the active-TCP-listener list, which the kernel does not provide.
 
 | Area | Status |
@@ -176,7 +176,7 @@ The patch teaches the FreeBSD runtime about the PS5. Each change has a measured 
 | [`port/aot/`](port/aot/) | NativeAOT publish: linker wrapper, MSBuild hooks (with `build-aot.sh`, `publish-aot.sh`) |
 | [`samples/hello`](samples/hello) | Console app: JIT, GC, exceptions, threads, IO, TCP |
 | [`samples/web`](samples/web) | ASP.NET Core minimal API demo (`/`, `/info`, `/version`, `/fib/{n}`, `/echo`) |
-| [`samples/conformance`](samples/conformance) | The 160-check suite that runs on the console |
+| [`samples/conformance`](samples/conformance) | The 161-check suite that runs on the console |
 | [`samples/plugins`](samples/plugins) | Plugin contract and sample plugins (NuGet dependency, resources, v1/v2, Roslyn) |
 | [`samples/webprobe`](samples/webprobe) | Step-by-step ASP.NET startup probe for debugging |
 | [`samples/aotprobe`](samples/aotprobe), [`samples/hostprobe`](samples/hostprobe) | NativeAOT probes: sleeps, timers, `Thread.Join`, GC suspension, host and Kestrel shutdown |

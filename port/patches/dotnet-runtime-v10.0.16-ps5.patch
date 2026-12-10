@@ -2024,10 +2024,10 @@ index 000000000..a8db3e797
 +bool PathExists(const std::string& path);
 diff --git a/src/coreclr/hosts/ps5host/ps5host.cpp b/src/coreclr/hosts/ps5host/ps5host.cpp
 new file mode 100644
-index 000000000..ce3de835e
+index 000000000..8d0441ac4
 --- /dev/null
 +++ b/src/coreclr/hosts/ps5host/ps5host.cpp
-@@ -0,0 +1,688 @@
+@@ -0,0 +1,680 @@
 +// Licensed to the .NET Foundation under one or more agreements.
 +// The .NET Foundation licenses this file to you under the MIT license.
 +
@@ -2114,23 +2114,15 @@ index 000000000..ce3de835e
 +    }
 +}
 +
-+// Self-test for samples/conformance-aot: fork (the error-checking wrapper in ps5syscalls.c, which tells the child from
-+// the parent by rdx) with a child that exits at once. Returns the child's exit status, or -errno.
-+extern "C" __attribute__((visibility("default"))) int ps5aot_fork_selftest(int childExitCode)
++// Self-test for samples/conformance-aot: fork must be refused (ps5syscalls.c) and never reach the kernel, since a
++// forking payload took the console off the network. Returns -errno, or the pid if fork unexpectedly succeeded (the
++// child then exits at once).
++extern "C" __attribute__((visibility("default"))) int ps5aot_fork_selftest()
 +{
 +    pid_t pid = fork();
 +    if (pid == 0)
-+        _exit(childExitCode);
-+    if (pid < 0)
-+        return -errno;
-+    int status = 0;
-+    pid_t waited;
-+    while ((waited = waitpid(pid, &status, 0)) == -1 && errno == EINTR)
-+    {
-+    }
-+    if (waited != pid)
-+        return -errno;
-+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1000 - status;
++        _exit(0);
++    return pid < 0 ? -errno : pid;
 +}
 +#else
 +#include "componentdeps.h"
@@ -2718,10 +2710,10 @@ index 000000000..ce3de835e
 +}
 diff --git a/src/coreclr/hosts/ps5host/ps5syscalls.c b/src/coreclr/hosts/ps5host/ps5syscalls.c
 new file mode 100644
-index 000000000..13993cb72
+index 000000000..f764ccde4
 --- /dev/null
 +++ b/src/coreclr/hosts/ps5host/ps5syscalls.c
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,108 @@
 +// Licensed to the .NET Foundation under one or more agreements.
 +// The .NET Foundation licenses this file to you under the MIT license.
 +
@@ -2815,30 +2807,21 @@ index 000000000..13993cb72
 +int __wrap_setgid(gid_t gid) { return (int)PS5_SYSCALL(SysSetgid, gid, 0, 0, 0); }
 +int __wrap_ptrace(int request, pid_t pid, void* addr, int data) { return (int)PS5_SYSCALL(SysPtrace, request, pid, addr, data); }
 +
-+// fork(2) answers in two registers: rax is the child's pid in the parent, and rdx is 1 in the child (where rax holds
-+// the parent's pid). The SDK stub returns rax alone, so the child would also believe it is the parent.
-+// This calls the kernel directly, without libthr's fork handlers: callers must only exec or _exit in the child, which
-+// is what System.Native and the PAL do.
++// fork and vfork are refused without calling the kernel. On 2026-12-10 the console stopped answering on the network
++// (ping, Payload Manager) the moment a NativeAOT payload forked (conformance-aot's former fork self-test, a child that
++// only called _exit), and needed to be restarted. A child could not do anything useful anyway: the kernel only
++// executes signed programs, so Process.Start fails before it forks (System.Native checks access(X_OK) first).
 +pid_t __wrap_fork(void)
 +{
-+    long rax = SysFork;
-+    long rdx = 0;
-+    unsigned char failed;
-+    __asm__ volatile("syscall\n\tsetc %1"
-+                     : "+a"(rax), "=q"(failed), "=d"(rdx)
-+                     :
-+                     : "rcx", "rdi", "rsi", "r8", "r9", "r10", "r11", "memory", "cc");
-+    if (failed)
-+    {
-+        errno = (int)rax;
-+        return -1;
-+    }
-+    return rdx != 0 ? 0 : (pid_t)rax;
++    errno = ENOSYS;
++    return -1;
 +}
 +
-+// vfork as fork: the child gets its own address space, which vfork's contract allows. A wrapper function cannot
-+// implement a real vfork (the child would return through, and overwrite, a stack frame the parent still uses).
-+pid_t __wrap_vfork(void) { return __wrap_fork(); }
++pid_t __wrap_vfork(void)
++{
++    errno = ENOSYS;
++    return -1;
++}
 diff --git a/src/coreclr/hosts/ps5host/ps5syscalls.list b/src/coreclr/hosts/ps5host/ps5syscalls.list
 new file mode 100644
 index 000000000..975154d53

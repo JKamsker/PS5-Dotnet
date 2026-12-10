@@ -8,7 +8,7 @@ Checked or a Release runtime. Apps can also be published with NativeAOT as their
 - `samples/web` (ASP.NET Core minimal APIs on Kestrel) serves requests to the LAN. It shuts down cleanly with
   `POST /shutdown` when a token is configured (`env.SHUTDOWN_TOKEN=...`, sent as the `X-Shutdown-Token` header), or
   after `env.RUN_SECONDS=...`. `GET /version` shows which build of the app runs (see `app-swap-demo.sh`).
-- `samples/conformance` runs **160 checks on the console**. All pass except the active-TCP-listener list (see "Known
+- `samples/conformance` runs **161 checks on the console**. All pass except the active-TCP-listener list (see "Known
   gaps"); the named `Mutex` works since `ps5syscalls.c` (2026-12-10). Groups:
   - platform: crypto and TLS (static OpenSSL 3.5), ICU cultures/collation/IDN (static ICU 77), IANA time zones,
     process info, file IO and times, FileSystemWatcher, memory-mapped files, sockets, HttpClient/HttpListener, HTTPS,
@@ -203,9 +203,10 @@ distro-agnostic `dlopen` shim). P/Invokes into those libraries go through `PINVO
   ICU or OpenSSL reference (list: `ps5syscalls.list`, read by this CMakeLists and by the NativeAOT link), linked in
   with `-Wl,--wrap`. The SDK implements about 230 libc functions as a bare `syscall` instruction that ignores the carry
   flag: a failed call returns the error number as its result and leaves `errno` alone, so `openat` failing with
-  ENOENT returns "fd 2". The wrappers check the flag and return -1 with `errno` set. `fork` also reads rdx, which the
-  kernel sets to 1 in the child (the stub returned the parent's pid there, so the child thought it was the parent);
-  `vfork` is `fork`. `umask` (cannot fail) and `posix_fadvise` (returns the error number by design) stay as they are.
+  ENOENT returns "fd 2". The wrappers check the flag and return -1 with `errno` set. `fork` and `vfork` fail with
+  ENOSYS without calling the kernel: the console dropped off the network the moment a NativeAOT payload forked
+  (2026-12-10), and a child could not run anything anyway. `umask` (cannot fail) and `posix_fadvise` (returns the error
+  number by design) stay as they are.
 - Before the runtime starts, the host reopens fds 0–2 if they are closed, because a payload starts without them.
 - `componentdeps.cpp` answers the `libhostpolicy` P/Invokes behind `AssemblyDependencyResolver`
   (`corehost_resolve_component_dependencies`, `corehost_set_error_writer`). It reads the plugin's `.deps.json`:
