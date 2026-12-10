@@ -1,0 +1,10 @@
+execprobe: executable memory limits (1 MiB steps, cap 1 GiB)
+RLIMIT_AS cur=7fffffffffffffff
+RLIMIT_DATA cur=800000000
+E  anonymous RW (control)                    1024 MiB (cap reached)  code ran: no
+A  anonymous RWX                             1024 MiB (cap reached)  code ran: yes
+B  reserve + mprotect RWX                    1024 MiB (cap reached)  code ran: yes
+C  reserve + mprotect RW, write, RX          1024 MiB (cap reached)  code ran: yes
+D  SHM_ANON RX view + RW view                1024 MiB (cap reached)  code ran: yes
+A2 anonymous RWX again (after freeing)       1024 MiB (cap reached)  code ran: yes
+done

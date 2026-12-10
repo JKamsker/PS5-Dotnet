@@ -19,5 +19,6 @@ args=(bash "/src/$1")
 shift
 exec env MSYS_NO_PATHCONV=1 docker run --rm ${DOCK_TTY:+-it} \
     -e SYNC_FULL="${SYNC_FULL:-0}" \
+    -e FLAVOR="${FLAVOR:-Checked}" \
     -v "$port:/src:ro" -v "$repo/out:/out" -v ps5-dotnet-work:/work \
     ps5-dotnet-port "${args[@]}" "$@"

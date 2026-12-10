@@ -4,11 +4,16 @@ Usage (from Git Bash: prefix with MSYS_NO_PATHCONV=1):
   python port/deploy.py framework                 upload out/dotnet/shared -> /data/dotnet/shared (skips files already current on the console)
   python port/deploy.py aspnetcore                upload out/dotnet/aspnetcore -> /data/dotnet/aspnetcore
   python port/deploy.py data                      upload tzdata, CA bundle and ICU data (zoneinfo/, ssl/, icu/; see stage-data.sh)
-  python port/deploy.py app <dir> <name>          upload an app folder -> /data/dotnet/apps/<name> (always all files)
-  python port/deploy.py conf <name> [k=v ...]     write /data/dotnet/ps5host.conf for app <name>
-                                                  (aspnetcore=1 adds the ASP.NET Core framework folder)
+  python port/deploy.py release                   upload the Release CoreLib (out/dotnet/release -> /data/dotnet/release)
+  python port/deploy.py app <dir> <name>          upload an app folder -> /data/dotnet/apps/<name> (top-level files always;
+                                                  subfolders such as plugins/ only when changed)
+  python port/deploy.py conf <name> [k=v ...]     write /data/dotnet/ps5host.conf for app <name>, and ps5host.release.conf
+                                                  (Release CoreLib first); aspnetcore=1 adds the ASP.NET Core folder
   python port/deploy.py ls <remote dir>            list a folder on the console
-  python port/deploy.py run [seconds]             send out/ps5host.elf to elfldr :9021 and stream the log
+  python port/deploy.py run [seconds]             start the host and stream its log: out/ps5host.elf, or with
+                                                  FLAVOR=release out/ps5host-release.elf. Sent to elfldr :9021; if
+                                                  elfldr is not running, uploaded to the Payload Manager folder and
+                                                  started with loadpayload.
   python port/deploy.py kill [pid]                stop ps5host via the Payload Manager (default: pid of the last run)
 
 Uploads go through the Web File Manager payload (:8888, client in wfm.py), which it loads via Payload Manager and
@@ -34,6 +39,9 @@ WFM = Wfm(HOST)
 WFM_ELF = "/data/pldmgr/payloads/ps5-web-file-manager/ps5-web-file-manager_v1.12.elf"
 REMOTE_ROOT = "/data/dotnet"
 LOG_PORT = 5100
+PLDMGR_DIR = "/data/pldmgr/payloads/ps5dotnet"  # Payload Manager only starts ELFs below /data/pldmgr/payloads
+FLAVOR = os.environ.get("FLAVOR", "checked").lower()
+ELF_NAME = "ps5host.elf" if FLAVOR == "checked" else f"ps5host-{FLAVOR}.elf"
 FORCE = os.environ.get("DEPLOY_FORCE") == "1"  # re-upload every file
 UPLOAD_ATTEMPTS = 4
 PID_FILE = os.path.join(ROOT, "out", "ps5host.pid")
@@ -114,7 +122,10 @@ def ensure_dir(path):
         WFM.mkdir(parent or "/", name)
 
 
-def upload_dir(local_dir, remote_dir, force=False):
+def upload_dir(local_dir, remote_dir, force=False, force_subdirs=None):
+    """force: re-send files even if current; force_subdirs (default: force) applies to subfolders."""
+    if force_subdirs is None:
+        force_subdirs = force
     ensure_dir(remote_dir)
     existing = remote_listing(remote_dir) or {}
     names = sorted(os.listdir(local_dir))
@@ -122,7 +133,7 @@ def upload_dir(local_dir, remote_dir, force=False):
     for n in names:
         p = os.path.join(local_dir, n)
         if os.path.isdir(p):
-            upload_dir(p, f"{remote_dir}/{n}", force)
+            upload_dir(p, f"{remote_dir}/{n}", force_subdirs)
             continue
         if not (force or FORCE) and is_current(p, existing.get(n)):
             continue
@@ -148,15 +159,36 @@ def cmd_conf(name, *pairs):
              f"log_listen={LOG_PORT}", "log_wait_s=20", f"log_file={REMOTE_ROOT}/logs/ps5host.log"]
     lines += list(pairs)
     write_remote_text(f"{REMOTE_ROOT}/ps5host.conf", "\n".join(lines) + "\n")
+    # Read on top of ps5host.conf by the Release host only: its CoreLib must match the Release runtime.
+    write_remote_text(f"{REMOTE_ROOT}/ps5host.release.conf", f"framework={REMOTE_ROOT}/release:{framework}\n")
+
+
+def launch(elf_path):
+    """Sends the ELF to elfldr :9021; if nothing listens there, starts it through the Payload Manager instead."""
+    elf = open(elf_path, "rb").read()
+    name = os.path.basename(elf_path)
+    try:
+        s = socket.create_connection((HOST, 9021), timeout=10)
+    except OSError as e:
+        print(f"elfldr :9021 not reachable ({e}); starting {name} through the Payload Manager")
+        wfm_start()
+        try:
+            ensure_dir(PLDMGR_DIR)
+            existing = (remote_listing(PLDMGR_DIR) or {}).get(name)
+            if not is_current(elf_path, existing):
+                put_with_retry(elf_path, PLDMGR_DIR)
+        finally:
+            wfm_stop()
+        print(pldmgr_load(f"{PLDMGR_DIR}/{name}").strip())
+        return
+    s.sendall(elf)
+    s.close()
+    print(f"sent {name} ({len(elf)} bytes) to elfldr")
 
 
 def cmd_run(seconds="120"):
-    elf = open(os.path.join(ROOT, "out", "ps5host.elf"), "rb").read()
-    s = socket.create_connection((HOST, 9021), timeout=10)
-    s.sendall(elf)
-    s.close()
-    print(f"sent ps5host.elf ({len(elf)} bytes) to elfldr")
-    deadline = time.time() + 20
+    launch(os.path.join(ROOT, "out", ELF_NAME))
+    deadline = time.time() + 30
     while True:
         try:
             log = socket.create_connection((HOST, LOG_PORT), timeout=5)
@@ -221,8 +253,11 @@ def main(argv):
                     upload_dir(local, f"{REMOTE_ROOT}/{sub}")
         elif cmd == "aspnetcore":
             upload_dir(os.path.join(ROOT, "out", "dotnet", "aspnetcore"), f"{REMOTE_ROOT}/aspnetcore")
+        elif cmd == "release":
+            upload_dir(os.path.join(ROOT, "out", "dotnet", "release"), f"{REMOTE_ROOT}/release")
         elif cmd == "app":
-            upload_dir(args[0], f"{REMOTE_ROOT}/apps/{args[1]}", force=True)  # small; same-size rebuilds are common
+            # Top-level files always (small; same-size rebuilds are common); plugins/ etc. only when changed.
+            upload_dir(args[0], f"{REMOTE_ROOT}/apps/{args[1]}", force=True, force_subdirs=False)
         elif cmd == "conf":
             cmd_conf(*args)
         else:

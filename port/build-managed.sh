@@ -3,4 +3,5 @@
 set -e
 sh /src/sync.sh
 cd /work/runtime
-exec ./build.sh -subset clr.corelib+libs.sfx -os freebsd -arch x64 -rc Checked -lc Release /p:CrossBuild=false "$@"
+# FLAVOR picks the CoreLib flavor (it must match the native runtime); the libraries are always Release.
+exec ./build.sh -subset clr.corelib+libs.sfx -os freebsd -arch x64 -rc "${FLAVOR:-Checked}" -lc Release /p:CrossBuild=false "$@"

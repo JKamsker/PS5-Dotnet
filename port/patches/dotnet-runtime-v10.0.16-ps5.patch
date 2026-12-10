@@ -203,14 +203,14 @@ index 4be3bbe8b..ba5753909 100644
  endif()
 diff --git a/src/coreclr/hosts/ps5host/CMakeLists.txt b/src/coreclr/hosts/ps5host/CMakeLists.txt
 new file mode 100644
-index 000000000..1773d195f
+index 000000000..af7e8bbbe
 --- /dev/null
 +++ b/src/coreclr/hosts/ps5host/CMakeLists.txt
 @@ -0,0 +1,38 @@
 +# PS5 payload host: one static ELF with the runtime, the JIT and the native library shims.
 +project(ps5host)
 +
-+add_executable_clr(ps5host ps5host.cpp ps5env.cpp runtimeconfig.cpp ps5compat.c)
++add_executable_clr(ps5host ps5host.cpp ps5env.cpp runtimeconfig.cpp componentdeps.cpp crashreport.cpp ps5compat.c)
 +
 +# Same native libs the single-file host links on Unix, minus GSSAPI (not available on PS5).
 +# OpenSSL is linked statically (port/thirdparty/openssl).
@@ -245,6 +245,708 @@ index 000000000..1773d195f
 +    -Wl,-u,DotNetRuntimeContractDescriptor)
 +
 +install_clr(TARGETS ps5host DESTINATIONS . COMPONENT runtime)
+diff --git a/src/coreclr/hosts/ps5host/componentdeps.cpp b/src/coreclr/hosts/ps5host/componentdeps.cpp
+new file mode 100644
+index 000000000..cc9602954
+--- /dev/null
++++ b/src/coreclr/hosts/ps5host/componentdeps.cpp
+@@ -0,0 +1,273 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++// The two libhostpolicy exports that System.Runtime.Loader.AssemblyDependencyResolver calls, for a host that has no
++// hostpolicy. AssemblyDependencyResolver(path) asks for a plugin's ("component's") assembly paths and native/resource
++// search folders; this answers from the component's <name>.deps.json, as hostpolicy does for a published component:
++//   - assets are looked up next to the component (publish output is flat; runtimeTargets keep their relative path),
++//   - runtimeTargets for this platform's RIDs (freebsd-x64, freebsd, unix-x64, unix, any) come before plain runtime
++//     assets of the same name,
++//   - without a .deps.json, every *.dll in the component's folder is a candidate,
++//   - a runtime asset listed in .deps.json but missing on disk is an error, reported through the error writer.
++// Not supported: NuGet cache probing (unpublished build output), additional probing paths, framework references of
++// the component (they resolve from the app's frameworks anyway).
++
++#include "componentdeps.h"
++
++#include <dirent.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/stat.h>
++
++#include <string>
++#include <vector>
++
++#include "jsonreader.h"
++
++namespace
++{
++    typedef void (*ResultFn)(const char* assemblyPaths, const char* nativeSearchPaths, const char* resourceSearchPaths);
++    typedef void (*ErrorWriterFn)(const char* message);
++
++    // hostpolicy's StatusCode::ResolverResolveFailure / InvalidArgFailure.
++    const int kResolverResolveFailure = (int)0x8000808C;
++    const int kInvalidArgFailure = (int)0x80008081;
++    const char kPathSeparator = ':';
++    const char* const kRids[] = {"freebsd-x64", "freebsd", "unix-x64", "unix", "any"};
++
++    thread_local ErrorWriterFn t_errorWriter = nullptr;
++
++    void WriteError(const std::string& message)
++    {
++        if (t_errorWriter != nullptr)
++            t_errorWriter(message.c_str());
++    }
++
++    bool FileExists(const std::string& path)
++    {
++        struct stat st;
++        return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
++    }
++
++    bool ReadFile(const std::string& path, std::string& text)
++    {
++        FILE* f = fopen(path.c_str(), "rb");
++        if (f == nullptr)
++            return false;
++        char buf[4096];
++        size_t n;
++        while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
++            text.append(buf, n);
++        bool ok = ferror(f) == 0;
++        fclose(f);
++        return ok;
++    }
++
++    std::string BaseName(const std::string& path)
++    {
++        size_t slash = path.find_last_of('/');
++        return slash == std::string::npos ? path : path.substr(slash + 1);
++    }
++
++    std::string DirName(const std::string& path)
++    {
++        size_t slash = path.find_last_of('/');
++        return slash == std::string::npos ? std::string(".") : (slash == 0 ? std::string("/") : path.substr(0, slash));
++    }
++
++    bool IsOurRid(const std::string& rid)
++    {
++        for (const char* r : kRids)
++        {
++            if (rid == r)
++                return true;
++        }
++        return false;
++    }
++
++    void AddUnique(std::vector<std::string>& list, const std::string& item)
++    {
++        for (const std::string& s : list)
++        {
++            if (s == item)
++                return;
++        }
++        list.push_back(item);
++    }
++
++    std::string Join(const std::vector<std::string>& items)
++    {
++        std::string out;
++        for (const std::string& s : items)
++        {
++            if (!out.empty())
++                out += kPathSeparator;
++            out += s;
++        }
++        return out;
++    }
++
++    struct Assets
++    {
++        std::vector<std::string> ridAssemblies; // relative paths from runtimeTargets
++        std::vector<std::string> assemblies;    // relative paths from runtime
++        std::vector<std::string> nativeDirs;    // relative folders holding native assets
++    };
++
++    // Reads {"asset/path": {...}, ...}; for runtimeTargets the value carries "rid" and "assetType".
++    bool ReadAssetSection(ps5json::Reader& r, const std::string& section, Assets& assets)
++    {
++        return ps5json::ForEachMember(r, [&](const std::string& asset) {
++            if (section == "runtime")
++            {
++                assets.assemblies.push_back(asset);
++                return r.Skip();
++            }
++            if (section == "native")
++            {
++                AddUnique(assets.nativeDirs, asset.find('/') == std::string::npos ? std::string() : DirName(asset));
++                return r.Skip();
++            }
++            if (section != "runtimeTargets")
++                return r.Skip(); // resources: the component folder is the resource root
++            std::string rid, assetType;
++            bool ok = ps5json::ForEachMember(r, [&](const std::string& field) {
++                std::string value;
++                bool scalar;
++                if (!r.Value(value, scalar))
++                    return false;
++                if (field == "rid")
++                    rid = value;
++                else if (field == "assetType")
++                    assetType = value;
++                return true;
++            });
++            if (ok && IsOurRid(rid))
++            {
++                if (assetType == "runtime")
++                    assets.ridAssemblies.push_back(asset);
++                else if (assetType == "native")
++                    AddUnique(assets.nativeDirs, DirName(asset));
++            }
++            return ok;
++        });
++    }
++
++    // Reads the first target of a .deps.json (a published component has one).
++    bool ReadDeps(const std::string& text, Assets& assets)
++    {
++        ps5json::Reader r(text);
++        return ps5json::ForEachMember(r, [&](const std::string& key) {
++            if (key != "targets")
++                return r.Skip();
++            bool first = true;
++            return ps5json::ForEachMember(r, [&](const std::string&) {
++                if (!first)
++                    return r.Skip();
++                first = false;
++                return ps5json::ForEachMember(r, [&](const std::string&) {      // "Name/1.0.0"
++                    return ps5json::ForEachMember(r, [&](const std::string& section) { // runtime, native, ...
++                        if (section == "runtime" || section == "native" || section == "runtimeTargets" || section == "resources")
++                            return ReadAssetSection(r, section, assets);
++                        return r.Skip();
++                    });
++                });
++            });
++        });
++    }
++
++    std::vector<std::string> AllAssembliesIn(const std::string& dir)
++    {
++        std::vector<std::string> out;
++        DIR* d = opendir(dir.c_str());
++        if (d == nullptr)
++            return out;
++        while (dirent* e = readdir(d))
++        {
++            std::string name = e->d_name;
++            if (name.size() > 4 && name.compare(name.size() - 4, 4, ".dll") == 0)
++                out.push_back(dir + "/" + name);
++        }
++        closedir(d);
++        return out;
++    }
++
++    int ResolveComponentDependencies(const char* componentMainAssemblyPath, ResultFn result)
++    {
++        if (componentMainAssemblyPath == nullptr || result == nullptr)
++            return kInvalidArgFailure;
++        std::string component = componentMainAssemblyPath;
++        if (!FileExists(component))
++        {
++            WriteError("Failed to locate managed application [" + component + "]");
++            return kInvalidArgFailure;
++        }
++        std::string dir = DirName(component);
++        std::string name = BaseName(component);
++        std::string stem = name.size() > 4 && name.compare(name.size() - 4, 4, ".dll") == 0 ? name.substr(0, name.size() - 4) : name;
++        std::string depsPath = dir + "/" + stem + ".deps.json";
++
++        std::vector<std::string> assemblyPaths;
++        std::vector<std::string> nativePaths;
++        std::vector<std::string> resourcePaths = {dir};
++        std::string text;
++        if (!ReadFile(depsPath, text))
++        {
++            assemblyPaths = AllAssembliesIn(dir);
++            nativePaths.push_back(dir);
++        }
++        else
++        {
++            Assets assets;
++            if (!ReadDeps(text, assets))
++            {
++                WriteError("A JSON parsing exception occurred in [" + depsPath + "]");
++                return kResolverResolveFailure;
++            }
++            assemblyPaths.push_back(component);
++            std::string missing;
++            for (const std::vector<std::string>* list : {&assets.ridAssemblies, &assets.assemblies})
++            {
++                for (const std::string& rel : *list)
++                {
++                    // runtimeTargets keep their folder (runtimes/<rid>/lib/...), runtime assets are flat after publish.
++                    std::string full = dir + "/" + (list == &assets.ridAssemblies ? rel : BaseName(rel));
++                    if (FileExists(full))
++                        AddUnique(assemblyPaths, full);
++                    else
++                        missing += (missing.empty() ? "" : ", ") + rel;
++                }
++            }
++            if (!missing.empty())
++            {
++                WriteError("An assembly specified in the application dependencies manifest (" + depsPath +
++                           ") was not found: " + missing);
++                return kResolverResolveFailure;
++            }
++            nativePaths.push_back(dir);
++            for (const std::string& rel : assets.nativeDirs)
++            {
++                if (!rel.empty())
++                    AddUnique(nativePaths, dir + "/" + rel);
++            }
++        }
++        result(Join(assemblyPaths).c_str(), Join(nativePaths).c_str(), Join(resourcePaths).c_str());
++        return 0;
++    }
++
++    ErrorWriterFn SetErrorWriter(ErrorWriterFn writer)
++    {
++        ErrorWriterFn previous = t_errorWriter;
++        t_errorWriter = writer;
++        return previous;
++    }
++}
++
++extern "C" const void* HostPolicyResolveDllImport(const char* name)
++{
++    if (strcmp(name, "corehost_resolve_component_dependencies") == 0)
++        return (const void*)&ResolveComponentDependencies;
++    if (strcmp(name, "corehost_set_error_writer") == 0)
++        return (const void*)&SetErrorWriter;
++    return nullptr;
++}
+diff --git a/src/coreclr/hosts/ps5host/componentdeps.h b/src/coreclr/hosts/ps5host/componentdeps.h
+new file mode 100644
+index 000000000..1641b473d
+--- /dev/null
++++ b/src/coreclr/hosts/ps5host/componentdeps.h
+@@ -0,0 +1,8 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++// Stands in for libhostpolicy's component resolution (AssemblyDependencyResolver), see componentdeps.cpp.
++#pragma once
++
++// P/Invoke override for "libhostpolicy": corehost_resolve_component_dependencies, corehost_set_error_writer.
++extern "C" const void* HostPolicyResolveDllImport(const char* name);
+diff --git a/src/coreclr/hosts/ps5host/crashreport.cpp b/src/coreclr/hosts/ps5host/crashreport.cpp
+new file mode 100644
+index 000000000..e79b4e65b
+--- /dev/null
++++ b/src/coreclr/hosts/ps5host/crashreport.cpp
+@@ -0,0 +1,163 @@
++// Fatal-signal report for the PS5 host. On a crash it writes one block to stderr (the log sink):
++//   ps5host: fatal signal 11 (SIGSEGV) code 1 addr 0x0 thread 12345
++//   ps5host:   rip 0x... rsp 0x... rbp 0x... rax 0x...
++//   ps5host:   anchor InstallCrashReporter=0x...   (link address from `nm ps5host.elf` gives the load bias)
++//   ps5host:   frame 0 0x...                       (frame-pointer walk, bounded to the faulting stack)
++// and ends the process with _exit(128 + signal). Managed frames show as addresses in JIT code heaps.
++#include "crashreport.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <pthread_np.h>
++#include <signal.h>
++#include <stdarg.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++
++namespace
++{
++// The PS5 kernel's signal ucontext is the FreeBSD 11 layout shifted by 0x30 bytes (see the TARGET_PS5 note in
++// pal/src/include/pal/context.h), so read the registers by offset rather than through the SDK's ucontext_t.
++const size_t kRaxOffset = 0x78;
++const size_t kRbpOffset = 0x88;
++const size_t kRipOffset = 0xE0;
++const size_t kRspOffset = 0xF8;
++
++const int kMaxFrames = 24;
++const uintptr_t kMaxStackSpan = 16u << 20;
++
++const int kSignals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGSYS, SIGABRT};
++
++// Signal stack for the main thread (runtime threads get theirs from the PAL): a fault from stack exhaustion can only
++// be reported on a separate stack.
++const size_t kAltStackSize = 64 * 1024;
++alignas(16) char g_altStack[kAltStackSize];
++
++// A pipe used to test whether memory is readable: write() copies from the address and fails with EFAULT instead of
++// faulting, so the frame walk cannot crash inside the handler.
++int g_probe[2] = {-1, -1};
++
++bool Readable(uintptr_t address, size_t size)
++{
++    if (g_probe[1] < 0)
++        return false;
++    ssize_t written = write(g_probe[1], (const void*)address, size);
++    if (written > 0)
++    {
++        char sink[16];
++        (void)read(g_probe[0], sink, sizeof(sink));
++    }
++    return written == (ssize_t)size;
++}
++
++const char* SignalName(int sig)
++{
++    switch (sig)
++    {
++        case SIGSEGV: return "SIGSEGV";
++        case SIGBUS: return "SIGBUS";
++        case SIGILL: return "SIGILL";
++        case SIGFPE: return "SIGFPE";
++        case SIGTRAP: return "SIGTRAP";
++        case SIGSYS: return "SIGSYS";
++        case SIGABRT: return "SIGABRT";
++        default: return "?";
++    }
++}
++
++// snprintf into a stack buffer and write(2): no stdio locks, which the crashing thread may hold.
++void Say(const char* format, ...)
++{
++    char line[256];
++    va_list args;
++    va_start(args, format);
++    int n = vsnprintf(line, sizeof(line), format, args);
++    va_end(args);
++    if (n <= 0)
++        return;
++    size_t len = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1;
++    (void)write(STDERR_FILENO, line, len);
++}
++
++uintptr_t Register(const void* context, size_t offset)
++{
++    uintptr_t value;
++    memcpy(&value, (const char*)context + offset, sizeof(value));
++    return value;
++}
++
++// Follows saved rbp links while they stay 8-byte aligned, move up the stack, stay within kMaxStackSpan of the
++// faulting rsp and are readable, so a corrupt chain stops the walk instead of faulting again.
++void WalkFrames(uintptr_t rsp, uintptr_t rbp)
++{
++    for (int frame = 0; frame < kMaxFrames; frame++)
++    {
++        if (rbp == 0 || (rbp & 7) != 0 || rbp < rsp || rbp - rsp > kMaxStackSpan || !Readable(rbp, 16))
++            return;
++        uintptr_t next;
++        uintptr_t ret;
++        memcpy(&next, (const void*)rbp, sizeof(next));
++        memcpy(&ret, (const void*)(rbp + 8), sizeof(ret));
++        if (ret == 0)
++            return;
++        Say("ps5host:   frame %d 0x%lx\n", frame, (unsigned long)ret);
++        if (next <= rbp)
++            return;
++        rbp = next;
++    }
++}
++
++void OnFatalSignal(int sig, siginfo_t* info, void* context)
++{
++    Say("ps5host: fatal signal %d (%s) code %d addr %p thread %d\n", sig, SignalName(sig), info ? info->si_code : 0,
++        info ? info->si_addr : nullptr, pthread_getthreadid_np());
++    if (context != nullptr)
++    {
++        uintptr_t rsp = Register(context, kRspOffset);
++        uintptr_t rbp = Register(context, kRbpOffset);
++        Say("ps5host:   rip 0x%lx rsp 0x%lx rbp 0x%lx rax 0x%lx\n", (unsigned long)Register(context, kRipOffset),
++            (unsigned long)rsp, (unsigned long)rbp, (unsigned long)Register(context, kRaxOffset));
++        Say("ps5host:   anchor InstallCrashReporter=%p\n", (void*)&InstallCrashReporter);
++        WalkFrames(rsp, rbp);
++    }
++    // No core dumps on the console; end here rather than re-raise into the system's crash handling.
++    _exit(128 + sig);
++}
++} // namespace
++
++void InstallCrashReporter()
++{
++    if (pipe(g_probe) == 0)
++    {
++        for (int fd : g_probe)
++        {
++            fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
++            fcntl(fd, F_SETFD, FD_CLOEXEC);
++        }
++    }
++    else
++    {
++        Say("ps5host: crash reporter: no probe pipe (errno %d), frames will not be walked\n", errno);
++    }
++
++    stack_t altStack;
++    memset(&altStack, 0, sizeof(altStack));
++    altStack.ss_sp = g_altStack;
++    altStack.ss_size = kAltStackSize;
++    if (sigaltstack(&altStack, nullptr) != 0)
++        Say("ps5host: crash reporter: sigaltstack failed (errno %d)\n", errno);
++
++    struct sigaction action;
++    memset(&action, 0, sizeof(action));
++    action.sa_sigaction = OnFatalSignal;
++    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
++    sigemptyset(&action.sa_mask);
++    for (int sig : kSignals)
++    {
++        if (sigaction(sig, &action, nullptr) != 0)
++            Say("ps5host: cannot install crash handler for %s\n", SignalName(sig));
++    }
++}
+diff --git a/src/coreclr/hosts/ps5host/crashreport.h b/src/coreclr/hosts/ps5host/crashreport.h
+new file mode 100644
+index 000000000..5be351e26
+--- /dev/null
++++ b/src/coreclr/hosts/ps5host/crashreport.h
+@@ -0,0 +1,7 @@
++// Fatal-signal report for the PS5 host: a payload killed by a signal otherwise leaves no trace in its log.
++#pragma once
++
++// Installs handlers for SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGSYS and SIGABRT. Call it before
++// coreclr_initialize: the runtime's own handlers keep these and pass faults that are not managed exceptions on to
++// the handler that was installed before them, so this sees only the crashes that would end the process.
++void InstallCrashReporter();
+diff --git a/src/coreclr/hosts/ps5host/jsonreader.h b/src/coreclr/hosts/ps5host/jsonreader.h
+new file mode 100644
+index 000000000..482bc1f94
+--- /dev/null
++++ b/src/coreclr/hosts/ps5host/jsonreader.h
+@@ -0,0 +1,221 @@
++// A small JSON reader for the host's own needs (runtimeconfig.json, component .deps.json): objects, arrays,
++// strings (with escapes), numbers and literals. Not a validator.
++#pragma once
++
++#include <stdlib.h>
++
++#include <string>
++
++namespace ps5json
++{
++    // A small JSON reader, enough for runtimeconfig.json: objects, arrays, strings, numbers, literals.
++    class Reader
++    {
++    public:
++        explicit Reader(const std::string& text) : m_s(text)
++        {
++            if (m_s.compare(0, 3, "\xEF\xBB\xBF") == 0)
++                m_pos = 3; // UTF-8 byte order mark
++        }
++
++        void SkipSpace()
++        {
++            while (m_pos < m_s.size())
++            {
++                char c = m_s[m_pos];
++                if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
++                    m_pos++;
++                else if (c == '/' && m_pos + 1 < m_s.size() && m_s[m_pos + 1] == '/')
++                    m_pos = m_s.find('\n', m_pos) == std::string::npos ? m_s.size() : m_s.find('\n', m_pos);
++                else
++                    break;
++            }
++        }
++
++        bool Consume(char c)
++        {
++            SkipSpace();
++            if (m_pos < m_s.size() && m_s[m_pos] == c)
++            {
++                m_pos++;
++                return true;
++            }
++            return false;
++        }
++
++        char Peek()
++        {
++            SkipSpace();
++            return m_pos < m_s.size() ? m_s[m_pos] : '\0';
++        }
++
++        bool String(std::string& out)
++        {
++            if (!Consume('"'))
++                return false;
++            out.clear();
++            while (m_pos < m_s.size())
++            {
++                char c = m_s[m_pos++];
++                if (c == '"')
++                    return true;
++                if (c != '\\')
++                {
++                    out += c;
++                    continue;
++                }
++                if (m_pos >= m_s.size())
++                    return false;
++                char e = m_s[m_pos++];
++                switch (e)
++                {
++                    case 'n': out += '\n'; break;
++                    case 't': out += '\t'; break;
++                    case 'r': out += '\r'; break;
++                    case 'b': out += '\b'; break;
++                    case 'f': out += '\f'; break;
++                    case 'u':
++                    {
++                        unsigned code;
++                        if (!Hex4(code))
++                            return false;
++                        if (code >= 0xD800 && code < 0xDC00 && m_s.compare(m_pos, 2, "\\u") == 0)
++                        {
++                            size_t save = m_pos;
++                            unsigned low;
++                            m_pos += 2;
++                            if (Hex4(low) && low >= 0xDC00 && low < 0xE000)
++                                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
++                            else
++                                m_pos = save;
++                        }
++                        AppendUtf8(out, code);
++                        break;
++                    }
++                    default: out += e; break;
++                }
++            }
++            return false;
++        }
++
++        // Reads a scalar as text (strings unquoted). Objects, arrays and null are skipped and reported as not scalar.
++        bool Value(std::string& out, bool& isScalar, int depth = 0)
++        {
++            char c = Peek();
++            isScalar = true;
++            if (c == '"')
++                return String(out);
++            if (c == '{' || c == '[')
++            {
++                isScalar = false;
++                return Skip(depth);
++            }
++            size_t start = m_pos;
++            while (m_pos < m_s.size() && m_s[m_pos] != ',' && m_s[m_pos] != '}' && m_s[m_pos] != ']' &&
++                   m_s[m_pos] != ' ' && m_s[m_pos] != '\n' && m_s[m_pos] != '\r' && m_s[m_pos] != '\t')
++                m_pos++;
++            out = m_s.substr(start, m_pos - start);
++            if (out == "null")
++                isScalar = false;
++            return !out.empty();
++        }
++
++        // Skips any value. Nesting deeper than MaxDepth is rejected rather than recursed into.
++        bool Skip(int depth = 0)
++        {
++            if (depth > MaxDepth)
++                return false;
++            char c = Peek();
++            if (c == '"')
++            {
++                std::string ignored;
++                return String(ignored);
++            }
++            if (c == '{' || c == '[')
++            {
++                char close = c == '{' ? '}' : ']';
++                m_pos++;
++                if (Consume(close))
++                    return true;
++                do
++                {
++                    if (c == '{')
++                    {
++                        std::string key;
++                        if (!String(key) || !Consume(':'))
++                            return false;
++                    }
++                    if (!Skip(depth + 1))
++                        return false;
++                } while (Consume(','));
++                return Consume(close);
++            }
++            std::string ignored;
++            bool scalar;
++            return Value(ignored, scalar, depth);
++        }
++
++    private:
++        static constexpr int MaxDepth = 64;
++
++        bool Hex4(unsigned& code)
++        {
++            if (m_pos + 4 > m_s.size())
++                return false;
++            code = 0;
++            for (int i = 0; i < 4; i++)
++            {
++                char h = m_s[m_pos++];
++                int digit = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10 : h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
++                if (digit < 0)
++                    return false;
++                code = code * 16 + (unsigned)digit;
++            }
++            return true;
++        }
++
++        static void AppendUtf8(std::string& out, unsigned code)
++        {
++            if (code < 0x80)
++                out += (char)code;
++            else if (code < 0x800)
++            {
++                out += (char)(0xC0 | (code >> 6));
++                out += (char)(0x80 | (code & 0x3F));
++            }
++            else if (code < 0x10000)
++            {
++                out += (char)(0xE0 | (code >> 12));
++                out += (char)(0x80 | ((code >> 6) & 0x3F));
++                out += (char)(0x80 | (code & 0x3F));
++            }
++            else
++            {
++                out += (char)(0xF0 | (code >> 18));
++                out += (char)(0x80 | ((code >> 12) & 0x3F));
++                out += (char)(0x80 | ((code >> 6) & 0x3F));
++                out += (char)(0x80 | (code & 0x3F));
++            }
++        }
++
++        const std::string& m_s;
++        size_t m_pos = 0;
++    };
++
++    // Walks an object, calling `onMember` for each key with the reader positioned at the value.
++    template <typename F>
++    bool ForEachMember(Reader& r, F onMember)
++    {
++        if (!r.Consume('{'))
++            return false;
++        if (r.Consume('}'))
++            return true;
++        do
++        {
++            std::string key;
++            if (!r.String(key) || !r.Consume(':') || !onMember(key))
++                return false;
++        } while (r.Consume(','));
++        return r.Consume('}');
++    }
++}
 diff --git a/src/coreclr/hosts/ps5host/ps5compat.c b/src/coreclr/hosts/ps5host/ps5compat.c
 new file mode 100644
 index 000000000..38b2b2f51
@@ -536,10 +1238,10 @@ index 000000000..a8db3e797
 +bool PathExists(const std::string& path);
 diff --git a/src/coreclr/hosts/ps5host/ps5host.cpp b/src/coreclr/hosts/ps5host/ps5host.cpp
 new file mode 100644
-index 000000000..92cc34feb
+index 000000000..751832964
 --- /dev/null
 +++ b/src/coreclr/hosts/ps5host/ps5host.cpp
-@@ -0,0 +1,394 @@
+@@ -0,0 +1,436 @@
 +// Licensed to the .NET Foundation under one or more agreements.
 +// The .NET Foundation licenses this file to you under the MIT license.
 +
@@ -564,6 +1266,10 @@ index 000000000..92cc34feb
 +//   env.NAME=value                           set an environment variable before starting the runtime
 +//   prop.NAME=value                          extra runtime property (AppContext switch)
 +//   arg=...                                  argument passed to Main (repeatable)
++//
++// Then <config>.<flavor>.conf (e.g. /data/dotnet/ps5host.release.conf), if present, is read on top: one config folder
++// can serve a Checked and a Release host, e.g. with framework=/data/dotnet/release:/data/dotnet/shared for the
++// Release CoreLib (the first folder that has an assembly wins).
 +
 +#include <arpa/inet.h>
 +#include <dirent.h>
@@ -581,6 +1287,8 @@ index 000000000..92cc34feb
 +#include <string>
 +#include <vector>
 +
++#include "componentdeps.h"
++#include "crashreport.h"
 +#include "coreclrhost.h"
 +#include "ps5env.h"
 +#include "runtimeconfig.h"
@@ -592,6 +1300,13 @@ index 000000000..92cc34feb
 +namespace
 +{
 +    const char kDefaultConfig[] = "/data/dotnet/ps5host.conf";
++#if defined(BUILDENV_CHECKED)
++    const char kFlavor[] = "checked";
++#elif defined(_DEBUG)
++    const char kFlavor[] = "debug";
++#else
++    const char kFlavor[] = "release";
++#endif
 +    const char kDefaultFramework[] = "/data/dotnet/shared";
 +    const char kDefaultLogFile[] = "/data/dotnet/logs/ps5host.log";
 +    const unsigned long kDefaultMemoryMb = 3072;
@@ -791,6 +1506,8 @@ index 000000000..92cc34feb
 +            return CompressionResolveDllImport(entryPointName);
 +        if (strcmp(libraryName, "libSystem.Security.Cryptography.Native.OpenSsl") == 0)
 +            return CryptoResolveDllImport(entryPointName);
++        if (strcmp(libraryName, "libhostpolicy") == 0)
++            return HostPolicyResolveDllImport(entryPointName); // AssemblyDependencyResolver (plugins)
 +        return nullptr;
 +    }
 +
@@ -805,6 +1522,17 @@ index 000000000..92cc34feb
 +        snprintf(buf, sizeof(buf), "0x%llx", v);
 +        return buf;
 +    }
++
++    // Milliseconds on CLOCK_MONOTONIC. Environment.TickCount64 reads CLOCK_MONOTONIC_COARSE: same base, coarser ticks.
++    long long MonotonicMs()
++    {
++        timespec ts;
++        clock_gettime(CLOCK_MONOTONIC, &ts);
++        return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++    }
++
++    // When main started, for the startup times in the log.
++    long long g_startMs = 0;
 +
 +    int Run(const Config& cfg)
 +    {
@@ -897,7 +1625,7 @@ index 000000000..92cc34feb
 +            printf("ps5host: coreclr_initialize failed: 0x%08x\n", (unsigned)hr);
 +            return 0x80;
 +        }
-+        printf("ps5host: runtime initialized\n");
++        printf("ps5host: runtime initialized after %lld ms\n", MonotonicMs() - g_startMs);
 +
 +        std::vector<const char*> argv;
 +        for (const std::string& a : cfg.args)
@@ -918,14 +1646,30 @@ index 000000000..92cc34feb
 +
 +int main(int argc, char** argv)
 +{
++    // Exported as PS5HOST_START_MS so the app can report its own startup time from process start.
++    g_startMs = MonotonicMs();
++    char startText[32];
++    snprintf(startText, sizeof(startText), "%lld", g_startMs);
++    setenv("PS5HOST_START_MS", startText, 1);
 +    const char* configPath = argc > 1 ? argv[1] : kDefaultConfig;
 +    Config cfg;
 +    std::string error;
 +    bool ok = LoadConfig(configPath, cfg, error);
++    std::string overlay = configPath;
++    if (overlay.size() > 5 && overlay.compare(overlay.size() - 5, 5, ".conf") == 0)
++        overlay.erase(overlay.size() - 5);
++    overlay += std::string(".") + kFlavor + ".conf";
++    struct stat overlaySt;
++    bool hasOverlay = ok && stat(overlay.c_str(), &overlaySt) == 0;
++    if (hasOverlay)
++        ok = LoadConfig(overlay.c_str(), cfg, error);
 +    EnsureStdFds();
 +    RedirectOutput(cfg);
++    InstallCrashReporter();
 +    time_t now = time(nullptr);
-+    printf("ps5host: start pid=%d %s", (int)getpid(), ctime(&now));
++    printf("ps5host: start pid=%d flavor=%s %s", (int)getpid(), kFlavor, ctime(&now));
++    if (hasOverlay)
++        printf("ps5host: config overlay %s\n", overlay.c_str());
 +    if (!ok)
 +    {
 +        printf("ps5host: %s\n", error.c_str());
@@ -936,186 +1680,19 @@ index 000000000..92cc34feb
 +}
 diff --git a/src/coreclr/hosts/ps5host/runtimeconfig.cpp b/src/coreclr/hosts/ps5host/runtimeconfig.cpp
 new file mode 100644
-index 000000000..1e20f418e
+index 000000000..f3d82455f
 --- /dev/null
 +++ b/src/coreclr/hosts/ps5host/runtimeconfig.cpp
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,63 @@
 +#include "runtimeconfig.h"
++
++#include "jsonreader.h"
 +
 +#include <stdio.h>
 +#include <stdlib.h>
 +
-+namespace
-+{
-+    // A small JSON reader, enough for runtimeconfig.json: objects, arrays, strings, numbers, literals.
-+    class Reader
-+    {
-+    public:
-+        explicit Reader(const std::string& text) : m_s(text) {}
-+
-+        void SkipSpace()
-+        {
-+            while (m_pos < m_s.size())
-+            {
-+                char c = m_s[m_pos];
-+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
-+                    m_pos++;
-+                else if (c == '/' && m_pos + 1 < m_s.size() && m_s[m_pos + 1] == '/')
-+                    m_pos = m_s.find('\n', m_pos) == std::string::npos ? m_s.size() : m_s.find('\n', m_pos);
-+                else
-+                    break;
-+            }
-+        }
-+
-+        bool Consume(char c)
-+        {
-+            SkipSpace();
-+            if (m_pos < m_s.size() && m_s[m_pos] == c)
-+            {
-+                m_pos++;
-+                return true;
-+            }
-+            return false;
-+        }
-+
-+        char Peek()
-+        {
-+            SkipSpace();
-+            return m_pos < m_s.size() ? m_s[m_pos] : '\0';
-+        }
-+
-+        bool String(std::string& out)
-+        {
-+            if (!Consume('"'))
-+                return false;
-+            out.clear();
-+            while (m_pos < m_s.size())
-+            {
-+                char c = m_s[m_pos++];
-+                if (c == '"')
-+                    return true;
-+                if (c != '\\')
-+                {
-+                    out += c;
-+                    continue;
-+                }
-+                if (m_pos >= m_s.size())
-+                    return false;
-+                char e = m_s[m_pos++];
-+                switch (e)
-+                {
-+                    case 'n': out += '\n'; break;
-+                    case 't': out += '\t'; break;
-+                    case 'r': out += '\r'; break;
-+                    case 'b': out += '\b'; break;
-+                    case 'f': out += '\f'; break;
-+                    case 'u':
-+                    {
-+                        if (m_pos + 4 > m_s.size())
-+                            return false;
-+                        unsigned code = (unsigned)strtoul(m_s.substr(m_pos, 4).c_str(), nullptr, 16);
-+                        m_pos += 4;
-+                        AppendUtf8(out, code); // surrogate pairs are not combined; not used in property values
-+                        break;
-+                    }
-+                    default: out += e; break;
-+                }
-+            }
-+            return false;
-+        }
-+
-+        // Reads a scalar as text (strings unquoted); returns false for objects/arrays, which it skips.
-+        bool Value(std::string& out, bool& isScalar)
-+        {
-+            char c = Peek();
-+            isScalar = true;
-+            if (c == '"')
-+                return String(out);
-+            if (c == '{' || c == '[')
-+            {
-+                isScalar = false;
-+                return Skip();
-+            }
-+            size_t start = m_pos;
-+            while (m_pos < m_s.size() && m_s[m_pos] != ',' && m_s[m_pos] != '}' && m_s[m_pos] != ']' &&
-+                   m_s[m_pos] != ' ' && m_s[m_pos] != '\n' && m_s[m_pos] != '\r' && m_s[m_pos] != '\t')
-+                m_pos++;
-+            out = m_s.substr(start, m_pos - start);
-+            return !out.empty();
-+        }
-+
-+        // Skips any value.
-+        bool Skip()
-+        {
-+            char c = Peek();
-+            if (c == '"')
-+            {
-+                std::string ignored;
-+                return String(ignored);
-+            }
-+            if (c == '{' || c == '[')
-+            {
-+                char close = c == '{' ? '}' : ']';
-+                m_pos++;
-+                if (Consume(close))
-+                    return true;
-+                do
-+                {
-+                    if (c == '{')
-+                    {
-+                        std::string key;
-+                        if (!String(key) || !Consume(':'))
-+                            return false;
-+                    }
-+                    if (!Skip())
-+                        return false;
-+                } while (Consume(','));
-+                return Consume(close);
-+            }
-+            std::string ignored;
-+            bool scalar;
-+            return Value(ignored, scalar);
-+        }
-+
-+    private:
-+        static void AppendUtf8(std::string& out, unsigned code)
-+        {
-+            if (code < 0x80)
-+                out += (char)code;
-+            else if (code < 0x800)
-+            {
-+                out += (char)(0xC0 | (code >> 6));
-+                out += (char)(0x80 | (code & 0x3F));
-+            }
-+            else
-+            {
-+                out += (char)(0xE0 | (code >> 12));
-+                out += (char)(0x80 | ((code >> 6) & 0x3F));
-+                out += (char)(0x80 | (code & 0x3F));
-+            }
-+        }
-+
-+        const std::string& m_s;
-+        size_t m_pos = 0;
-+    };
-+
-+    // Walks an object, calling `onMember` for each key with the reader positioned at the value.
-+    template <typename F>
-+    bool ForEachMember(Reader& r, F onMember)
-+    {
-+        if (!r.Consume('{'))
-+            return false;
-+        if (r.Consume('}'))
-+            return true;
-+        do
-+        {
-+            std::string key;
-+            if (!r.String(key) || !r.Consume(':') || !onMember(key))
-+                return false;
-+        } while (r.Consume(','));
-+        return r.Consume('}');
-+    }
-+}
++using ps5json::ForEachMember;
++using ps5json::Reader;
 +
 +bool ReadRuntimeConfigProperties(const std::string& path, PropertyList& out, std::string& error)
 +{
@@ -1127,7 +1704,13 @@ index 000000000..1e20f418e
 +    size_t n;
 +    while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
 +        text.append(buf, n);
++    bool readFailed = ferror(f) != 0;
 +    fclose(f);
++    if (readFailed)
++    {
++        error = "cannot read " + path;
++        return false;
++    }
 +
 +    Reader r(text);
 +    bool ok = ForEachMember(r, [&](const std::string& key) {
@@ -1227,6 +1810,59 @@ index 485d7661c..71c4f3501 100644
  
                  if ((GetReadyToRunHeader()->CoreHeader.Flags & READYTORUN_FLAG_PLATFORM_NEUTRAL_SOURCE) != 0)
                  {
+diff --git a/src/coreclr/minipal/Unix/doublemapping.cpp b/src/coreclr/minipal/Unix/doublemapping.cpp
+index 205a2cac7..5d7222297 100644
+--- a/src/coreclr/minipal/Unix/doublemapping.cpp
++++ b/src/coreclr/minipal/Unix/doublemapping.cpp
+@@ -16,6 +16,7 @@
+ #include <limits.h>
+ #include <errno.h>
+ #include <sys/resource.h>
++#include <minipal/ps5.h>
+ #if defined(TARGET_LINUX) && !defined(MFD_CLOEXEC)
+ #include <linux/memfd.h>
+ #include <sys/syscall.h> // __NR_memfd_create
+@@ -204,6 +205,10 @@ void* VMToOSInterface::ReserveDoubleMappedMemory(void *mapperHandle, size_t offs
+         result = mmap(result, size, PROT_NONE, mmapFlags | MAP_FIXED, fd, offset);
+         if (result == MAP_FAILED)
+         {
++#ifdef __PROSPERO__
++            fprintf(stderr, "ps5: ReserveDoubleMappedMemory: mmap fixed (offset 0x%zx, 0x%zx) failed: errno %d (%s)\n",
++                    offset, size, errno, strerror(errno));
++#endif
+             assert(false);
+             result = NULL;
+         }
+@@ -236,8 +241,17 @@ void* VMToOSInterface::ReserveDoubleMappedMemory(void *mapperHandle, size_t offs
+ 
+ void *VMToOSInterface::CommitDoubleMappedMemory(void* pStart, size_t size, bool isExecutable)
+ {
++#ifdef __PROSPERO__
++    if (minipal_ps5_mprotect(pStart, size, isExecutable ? (PROT_READ | PROT_EXEC) : (PROT_READ | PROT_WRITE)) == -1)
++#else
+     if (mprotect(pStart, size, isExecutable ? (PROT_READ | PROT_EXEC) : (PROT_READ | PROT_WRITE)) == -1)
++#endif
+     {
++#ifdef __PROSPERO__
++        // The JIT turns this into a failed code heap with no further detail; say why.
++        fprintf(stderr, "ps5: CommitDoubleMappedMemory(%p, 0x%zx, exec=%d) failed: errno %d (%s)\n",
++                pStart, size, (int)isExecutable, errno, strerror(errno));
++#endif
+         return NULL;
+     }
+ 
+@@ -601,7 +615,11 @@ void* VMToOSInterface::AllocateThunksFromTemplate(void* pTemplate, size_t templa
+         dataPageGenerator(((uint8_t*) pStart) + templateSize, templateSize);
+     }
+ 
++#ifdef __PROSPERO__
++    void *pStartCode = minipal_ps5_mmap(pStart, templateSize, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, pThunkData->fdImage, fileOffset);
++#else
+     void *pStartCode = mmap(pStart, templateSize, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, pThunkData->fdImage, fileOffset);
++#endif
+     if (pStart != pStartCode)
+     {
+         munmap(pStart, templateSize * 2);
 diff --git a/src/coreclr/pal/inc/unixasmmacrosamd64.inc b/src/coreclr/pal/inc/unixasmmacrosamd64.inc
 index 1d3d11c7d..69355bc13 100644
 --- a/src/coreclr/pal/inc/unixasmmacrosamd64.inc
@@ -1447,6 +2083,44 @@ index 8900ccd10..6d0280eb2 100644
              if (-1 == UnixFd)
              {
                  ERROR( "Unable to duplicate the Unix file descriptor!\n" );
+diff --git a/src/coreclr/pal/src/map/virtual.cpp b/src/coreclr/pal/src/map/virtual.cpp
+index 9143917af..1d30d388f 100644
+--- a/src/coreclr/pal/src/map/virtual.cpp
++++ b/src/coreclr/pal/src/map/virtual.cpp
+@@ -39,6 +39,7 @@ SET_DEFAULT_DEBUG_CHANNEL(VIRTUAL); // some headers have code with asserts, so d
+ #include <unistd.h>
+ #include <limits.h>
+ #include <dlfcn.h>
++#include <minipal/ps5.h>
+ 
+ #if HAVE_VM_ALLOCATE
+ #include <mach/vm_map.h>
+@@ -732,7 +733,11 @@ VIRTUALCommitMemory(
+ 
+ #ifndef TARGET_WASM
+     // Commit the pages
++#ifdef __PROSPERO__
++    if (minipal_ps5_mprotect((void *) StartBoundary, MemSize, nProtect) != 0)
++#else
+     if (mprotect((void *) StartBoundary, MemSize, nProtect) != 0)
++#endif
+     {
+         ERROR("mprotect() failed! Error(%d)=%s\n", errno, strerror(errno));
+         goto error;
+@@ -1212,8 +1217,13 @@ VirtualProtect(
+ 
+     pEntry = VIRTUALFindRegionInformation( StartBoundary );
+ #ifndef TARGET_WASM
++#ifdef __PROSPERO__
++    if ( 0 == minipal_ps5_mprotect( (LPVOID)StartBoundary, MemSize,
++                   W32toUnixAccessControl( flNewProtect ) ) )
++#else
+     if ( 0 == mprotect( (LPVOID)StartBoundary, MemSize,
+                    W32toUnixAccessControl( flNewProtect ) ) )
++#endif
+     {
+ #endif // !TARGET_WASM
+         /* Reset the access protection. */
 diff --git a/src/coreclr/pal/src/misc/sysinfo.cpp b/src/coreclr/pal/src/misc/sysinfo.cpp
 index 719051aca..33ad2a2b5 100644
 --- a/src/coreclr/pal/src/misc/sysinfo.cpp
@@ -1486,6 +2160,41 @@ index 250dcb9d1..b23423f03 100644
  
      // On OS X, we return the process start time expressed in Unix time (the number of seconds
      // since the start of the Unix epoch).
+diff --git a/src/coreclr/utilcode/explicitcontrolloaderheap.cpp b/src/coreclr/utilcode/explicitcontrolloaderheap.cpp
+index 06a5e76d1..b6f925d71 100644
+--- a/src/coreclr/utilcode/explicitcontrolloaderheap.cpp
++++ b/src/coreclr/utilcode/explicitcontrolloaderheap.cpp
+@@ -185,6 +185,11 @@ BOOL ExplicitControlLoaderHeap::ReservePages(size_t dwSizeToCommit)
+     // The caller is asking us to allocate the memory
+     else
+     {
++#ifdef TARGET_PS5
++        fprintf(stderr, "ps5: code heap ReservePages(0x%zx): reserved block %p of 0x%zx is %s\n", dwSizeToCommit,
++                (void*)m_reservedBlock.pVirtualAddress, (size_t)m_reservedBlock.dwVirtualSize,
++                m_reservedBlock.pVirtualAddress == NULL ? "missing (already used)" : "too small");
++#endif
+         return FALSE;
+     }
+ 
+@@ -204,12 +209,18 @@ BOOL ExplicitControlLoaderHeap::ReservePages(size_t dwSizeToCommit)
+ 
+     if (!CommitPages(pData, dwSizeToCommitPart))
+     {
++#ifdef TARGET_PS5
++        fprintf(stderr, "ps5: code heap ReservePages: commit of 0x%zx at %p failed\n", dwSizeToCommitPart, (void*)pData);
++#endif
+         return FALSE;
+     }
+ 
+     NewHolder<LoaderHeapBlock> pNewBlock = new (nothrow) LoaderHeapBlock;
+     if (pNewBlock == NULL)
+     {
++#ifdef TARGET_PS5
++        fprintf(stderr, "ps5: code heap ReservePages: out of native memory for the block header\n");
++#endif
+         return FALSE;
+     }
+ 
 diff --git a/src/coreclr/vm/amd64/asmhelpers.S b/src/coreclr/vm/amd64/asmhelpers.S
 index fb90ce2b1..b2f110dc5 100644
 --- a/src/coreclr/vm/amd64/asmhelpers.S
@@ -1499,6 +2208,26 @@ index fb90ce2b1..b2f110dc5 100644
  
  # <NOTE>
  # Helper to calculate the offset of native thread local variable `t_ThreadStatics`. The offset has to be found at runtime
+diff --git a/src/coreclr/vm/codeman.cpp b/src/coreclr/vm/codeman.cpp
+index cc5a1c2f3..a3a364477 100644
+--- a/src/coreclr/vm/codeman.cpp
++++ b/src/coreclr/vm/codeman.cpp
+@@ -2646,6 +2646,15 @@ HeapList* LoaderCodeHeap::CreateCodeHeap(CodeHeapRequestInfo *pInfo, LoaderHeap
+         pHp->reserveForJumpStubs = fAllocatedFromEmergencyJumpStubReserve ? pHp->maxCodeHeapSize : GetDefaultReserveForJumpStubs(pHp->maxCodeHeapSize);
+     }
+ 
++#ifdef TARGET_PS5
++    if (heapSize < initialRequestSize)
++    {
++        fprintf(stderr, "ps5: CreateCodeHeap: heap has 0x%zx bytes for a 0x%zx request (reserve 0x%zx at %p, initial block 0x%x, "
++                "emergency %d, personality %p, range %p..%p)\n", heapSize, initialRequestSize, reserveSize, (void*)pBaseAddr,
++                (unsigned)dwSizeAcquiredFromInitialBlock, (int)fAllocatedFromEmergencyJumpStubReserve,
++                (void*)pHp->CLRPersonalityRoutine, (void*)loAddr, (void*)hiAddr);
++    }
++#endif
+     _ASSERTE(heapSize >= initialRequestSize);
+ 
+     // We do not need to memset this memory, since ClrVirtualAlloc() guarantees that the memory is zero.
 diff --git a/src/coreclr/vm/peimagelayout.cpp b/src/coreclr/vm/peimagelayout.cpp
 index e0f911d92..3c992bf87 100644
 --- a/src/coreclr/vm/peimagelayout.cpp
@@ -1845,10 +2574,10 @@ index 1407d50e0..2a04e08ba 100644
          pal_dynamicload.c
 diff --git a/src/native/libs/System.Native/pal_inotify_ps5.c b/src/native/libs/System.Native/pal_inotify_ps5.c
 new file mode 100644
-index 000000000..188a1f6d8
+index 000000000..afc130b96
 --- /dev/null
 +++ b/src/native/libs/System.Native/pal_inotify_ps5.c
-@@ -0,0 +1,569 @@
+@@ -0,0 +1,672 @@
 +// Licensed to the .NET Foundation under one or more agreements.
 +// The .NET Foundation licenses this file to you under the MIT license.
 +
@@ -1857,7 +2586,7 @@ index 000000000..188a1f6d8
 +// Each instance owns a pipe and a thread. The thread rescans every watched directory every POLL_INTERVAL_MS and turns
 +// differences into events:
 +//   new name -> IN_CREATE, vanished name -> IN_DELETE, vanished + new name with the same inode -> IN_MOVED_FROM/TO
-+//   (same cookie), changed size or mtime -> IN_MODIFY, changed ctime only -> IN_ATTRIB, changed atime -> IN_ACCESS,
++//   (same cookie), changed size or mtime -> IN_MODIFY, changed ctime only -> IN_ATTRIB, changed atime of a file -> IN_ACCESS,
 +//   watched directory gone or replaced -> IN_DELETE_SELF + IN_IGNORED (watch removed).
 +// Not reported: IN_OPEN/IN_CLOSE_*, moves across directories (seen as delete + create), several changes to one file
 +// within one interval (one event). That is what FileSystemWatcher needs.
@@ -1866,6 +2595,11 @@ index 000000000..188a1f6d8
 +// at most PIPE_HIGH_WATER bytes unread in the pipe (less than FileSystemWatcher's smallest buffer, 4096), queues the
 +// rest, and reports IN_Q_OVERFLOW if the queue grows past QUEUE_LIMIT. inotify_rm_watch of the last watch queues
 +// IN_IGNORED and then closes the pipe's write end, so the reader sees end of file, as FileSystemWatcher expects.
++// While events are queued the thread flushes every FLUSH_INTERVAL_MS, so bursts are not throttled to the scan rate.
++// A rename's IN_MOVED_FROM and IN_MOVED_TO are queued and written together, so a reader never sees half of one.
++//
++// The thread ends when the reader closes its descriptor without removing the watches (a pipe hang-up, or the read
++// descriptor number now naming another file), so an abandoned instance does not keep scanning.
 +
 +#include "pal_config.h"
 +#include "pal_inotify_ps5.h"
@@ -1878,12 +2612,14 @@ index 000000000..188a1f6d8
 +#include <stdbool.h>
 +#include <stdlib.h>
 +#include <string.h>
++#include <signal.h>
 +#include <sys/ioctl.h>
 +#include <sys/stat.h>
 +#include <time.h>
 +#include <unistd.h>
 +
 +#define POLL_INTERVAL_MS 250
++#define FLUSH_INTERVAL_MS 10
 +#define PIPE_HIGH_WATER 2048
 +#define QUEUE_LIMIT (256 * 1024)
 +#define THREAD_STACK_SIZE (256 * 1024)
@@ -1917,6 +2653,9 @@ index 000000000..188a1f6d8
 +    struct Instance* next;
 +    int readFd;
 +    int writeFd;
++    dev_t readDev; // identity of the pipe's read end, to notice when readFd is closed and the number reused
++    ino_t readIno;
++    bool hasReadIdentity;
 +    pthread_mutex_t lock;
 +    pthread_t thread;
 +    Watch* watches;
@@ -1985,9 +2724,10 @@ index 000000000..188a1f6d8
 +    inst->queueLen += size;
 +}
 +
-+static void QueueRaw(Instance* inst, int32_t wd, uint32_t mask, uint32_t cookie, const char* name)
++// Returns false (after queueing one IN_Q_OVERFLOW) if `records` more records might not fit under QUEUE_LIMIT.
++static bool HasRoom(Instance* inst, size_t records)
 +{
-+    if (inst->queueLen + sizeof(struct inotify_event) + MAX_NAME + 1 > QUEUE_LIMIT)
++    if (inst->queueLen + records * (sizeof(struct inotify_event) + MAX_NAME + 1) > QUEUE_LIMIT)
 +    {
 +        // The reader is not keeping up: report one overflow and drop events until the queue drains.
 +        if (!inst->overflowed)
@@ -1995,9 +2735,15 @@ index 000000000..188a1f6d8
 +            inst->overflowed = true;
 +            Append(inst, -1, IN_Q_OVERFLOW, 0, NULL);
 +        }
-+        return;
++        return false;
 +    }
-+    Append(inst, wd, mask, cookie, name);
++    return true;
++}
++
++static void QueueRaw(Instance* inst, int32_t wd, uint32_t mask, uint32_t cookie, const char* name)
++{
++    if (HasRoom(inst, 1))
++        Append(inst, wd, mask, cookie, name);
 +}
 +
 +static void QueueEvent(Instance* inst, const Watch* w, uint32_t event, bool isDir, uint32_t cookie, const char* name)
@@ -2007,24 +2753,68 @@ index 000000000..188a1f6d8
 +    QueueRaw(inst, w->wd, event | (isDir ? IN_ISDIR : 0), cookie, name);
 +}
 +
-+// Writes whole records while the pipe holds less than PIPE_HIGH_WATER unread bytes. Returns false if the reader is gone.
++// Queues both halves of a rename or neither.
++static void QueueMove(Instance* inst, const Watch* w, bool isDir, const char* from, const char* to)
++{
++    bool wantFrom = (w->mask & IN_MOVED_FROM) != 0, wantTo = (w->mask & IN_MOVED_TO) != 0;
++    if ((!wantFrom && !wantTo) || !HasRoom(inst, 2))
++        return;
++    uint32_t cookie = ++inst->nextCookie;
++    if (cookie == 0)
++        cookie = ++inst->nextCookie;
++    uint32_t dirFlag = isDir ? IN_ISDIR : 0;
++    if (wantFrom)
++        Append(inst, w->wd, IN_MOVED_FROM | dirFlag, cookie, from);
++    if (wantTo)
++        Append(inst, w->wd, IN_MOVED_TO | dirFlag, cookie, to);
++}
++
++// True while the reader still holds the read end: the pipe is not hung up and readFd still names the same pipe.
++static bool ReaderAlive(Instance* inst)
++{
++    struct pollfd pfd = {inst->writeFd, 0, 0};
++    if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0)
++        return false;
++    if (!inst->hasReadIdentity)
++        return true;
++    struct stat st;
++    return fstat(inst->readFd, &st) == 0 && st.st_dev == inst->readDev && st.st_ino == inst->readIno;
++}
++
++static size_t RecordSize(const uint8_t* record)
++{
++    return sizeof(struct inotify_event) + ((const struct inotify_event*)record)->len;
++}
++
++// Writes whole records while the pipe holds less than PIPE_HIGH_WATER unread bytes; a rename's FROM/TO pair is written
++// as one unit. Returns false if the reader is gone.
 +static bool Flush(Instance* inst)
 +{
 +    size_t pos = 0;
 +    while (pos < inst->queueLen)
 +    {
++        const struct inotify_event* ev = (const struct inotify_event*)(inst->queue + pos);
++        size_t size = RecordSize(inst->queue + pos);
++        if ((ev->mask & IN_MOVED_FROM) != 0 && pos + size < inst->queueLen)
++        {
++            const struct inotify_event* next = (const struct inotify_event*)(inst->queue + pos + size);
++            if ((next->mask & IN_MOVED_TO) != 0 && next->cookie == ev->cookie)
++                size += RecordSize(inst->queue + pos + size);
++        }
 +        int unread = 0;
 +        if (ioctl(inst->readFd, FIONREAD, &unread) != 0)
 +            unread = 0;
-+        const struct inotify_event* ev = (const struct inotify_event*)(inst->queue + pos);
-+        size_t size = sizeof(*ev) + ev->len;
 +        if (unread > 0 && (size_t)unread + size > PIPE_HIGH_WATER)
 +            break;
-+        ssize_t n = write(inst->writeFd, inst->queue + pos, size);
++        ssize_t n;
++        do
++        {
++            n = write(inst->writeFd, inst->queue + pos, size);
++        } while (n < 0 && errno == EINTR);
 +        if (n < 0 && errno == EAGAIN)
 +            break;
 +        if (n != (ssize_t)size)
-+            return false; // EPIPE: the descriptor was closed
++            return false; // EPIPE: the read end was closed (a pipe write of <= PIPE_BUF bytes is never partial)
 +        pos += size;
 +    }
 +    if (pos > 0)
@@ -2072,14 +2862,22 @@ index 000000000..188a1f6d8
 +        {
 +            Entry* grown = (Entry*)realloc(entries, cap * 2 * sizeof(Entry));
 +            if (grown == NULL)
++            {
++                FreeEntries(entries, count);
++                entries = NULL;
 +                break;
++            }
 +            entries = grown;
 +            cap *= 2;
 +        }
 +        Entry* e = &entries[count];
 +        e->name = strdup(de->d_name);
 +        if (e->name == NULL)
++        {
++            FreeEntries(entries, count);
++            entries = NULL;
 +            break;
++        }
 +        e->ino = st.st_ino;
 +        e->isDir = S_ISDIR(st.st_mode);
 +        e->size = st.st_size;
@@ -2090,7 +2888,10 @@ index 000000000..188a1f6d8
 +    }
 +    closedir(dir);
 +    if (entries == NULL)
-+        return false;
++    {
++        errno = ENOMEM;
++        return false; // a partial list would report the missing names as deleted
++    }
 +    qsort(entries, count, sizeof(Entry), CompareEntries);
 +    *outEntries = entries;
 +    *outCount = count;
@@ -2108,12 +2909,13 @@ index 000000000..188a1f6d8
 +    return (Entry*)bsearch(&key, entries, count, sizeof(Entry), CompareEntries);
 +}
 +
-+// Compares a watch's snapshot with the directory now and queues the differences.
-+static void DiffWatch(Instance* inst, Watch* w, Entry* now, size_t nowCount)
++// Compares a watch's snapshot with the directory now and queues the differences. Returns false (nothing queued) if
++// out of memory, so the caller keeps the old snapshot and retries.
++static bool DiffWatch(Instance* inst, Watch* w, Entry* now, size_t nowCount)
 +{
 +    bool* matched = (bool*)calloc(nowCount > 0 ? nowCount : 1, sizeof(bool));
 +    if (matched == NULL)
-+        return;
++        return false;
 +
 +    for (size_t i = 0; i < w->count; i++)
 +    {
@@ -2126,7 +2928,7 @@ index 000000000..188a1f6d8
 +                QueueEvent(inst, w, IN_MODIFY, cur->isDir, 0, cur->name);
 +            else if (!SameTime(cur->ctime, old->ctime))
 +                QueueEvent(inst, w, IN_ATTRIB, cur->isDir, 0, cur->name);
-+            else if (!SameTime(cur->atime, old->atime))
++            else if (!cur->isDir && !SameTime(cur->atime, old->atime)) // scanning a subdirectory updates its atime
 +                QueueEvent(inst, w, IN_ACCESS, cur->isDir, 0, cur->name);
 +            continue;
 +        }
@@ -2143,10 +2945,8 @@ index 000000000..188a1f6d8
 +        }
 +        if (target != NULL)
 +        {
-+            uint32_t cookie = ++inst->nextCookie;
 +            matched[target - now] = true;
-+            QueueEvent(inst, w, IN_MOVED_FROM, old->isDir, cookie, old->name);
-+            QueueEvent(inst, w, IN_MOVED_TO, target->isDir, cookie, target->name);
++            QueueMove(inst, w, old->isDir, old->name, target->name);
 +        }
 +        else
 +        {
@@ -2160,6 +2960,7 @@ index 000000000..188a1f6d8
 +            QueueEvent(inst, w, IN_CREATE, now[j].isDir, 0, now[j].name);
 +    }
 +    free(matched);
++    return true;
 +}
 +
 +static void FreeWatch(Watch* w)
@@ -2201,31 +3002,58 @@ index 000000000..188a1f6d8
 +            QueueRaw(inst, w->wd, IN_DELETE_SELF, 0, NULL);
 +            DropWatch(inst, w);
 +        }
-+        else
++        else if (DiffWatch(inst, w, now, nowCount))
 +        {
-+            DiffWatch(inst, w, now, nowCount);
 +            FreeEntries(w->entries, w->count);
 +            w->entries = now;
 +            w->count = nowCount;
++        }
++        else
++        {
++            FreeEntries(now, nowCount);
 +        }
 +        w = next;
 +    }
 +}
 +
++static int64_t NowMs(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
 +static void* WorkerMain(void* arg)
 +{
 +    Instance* inst = (Instance*)arg;
++
++    // A write to a pipe whose reader is gone raises SIGPIPE on this thread; the error code is enough.
++    sigset_t pipeSet;
++    sigemptyset(&pipeSet);
++    sigaddset(&pipeSet, SIGPIPE);
++    pthread_sigmask(SIG_BLOCK, &pipeSet, NULL);
++
++    int64_t nextScan = 0;
 +    for (;;)
 +    {
 +        pthread_mutex_lock(&inst->lock);
-+        if (!inst->closing)
-+            ScanAll(inst);
-+        bool readerAlive = Flush(inst);
-+        bool done = !readerAlive || (inst->closing && inst->queueLen == 0);
++        bool done = !ReaderAlive(inst);
++        if (!done)
++        {
++            int64_t now = NowMs();
++            if (!inst->closing && now >= nextScan)
++            {
++                ScanAll(inst);
++                nextScan = now + POLL_INTERVAL_MS;
++            }
++            done = !Flush(inst) || (inst->closing && inst->queueLen == 0);
++        }
++        int64_t wait = inst->queueLen > 0 ? FLUSH_INTERVAL_MS : nextScan - NowMs();
 +        pthread_mutex_unlock(&inst->lock);
 +        if (done)
 +            break;
-+        poll(NULL, 0, POLL_INTERVAL_MS);
++        if (wait > 0)
++            poll(NULL, 0, (int)(wait < POLL_INTERVAL_MS ? wait : POLL_INTERVAL_MS));
 +    }
 +
 +    pthread_mutex_lock(&s_instancesLock);
@@ -2270,8 +3098,12 @@ index 000000000..188a1f6d8
 +        errno = ENOMEM;
 +        return -1;
 +    }
++    struct stat readSt;
++    inst->hasReadIdentity = fstat(fds[0], &readSt) == 0;
 +    inst->readFd = fds[0];
 +    inst->writeFd = fds[1];
++    inst->readDev = inst->hasReadIdentity ? readSt.st_dev : 0;
++    inst->readIno = inst->hasReadIdentity ? readSt.st_ino : 0;
 +    inst->nextWd = 1;
 +    pthread_mutex_init(&inst->lock, NULL);
 +
@@ -2655,10 +3487,10 @@ index c06428124..aa273e390 100644
      char path[PATH_MAX];
 diff --git a/src/native/minipal/ps5.h b/src/native/minipal/ps5.h
 new file mode 100644
-index 000000000..dcb10a517
+index 000000000..e4d7e1c5b
 --- /dev/null
 +++ b/src/native/minipal/ps5.h
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,98 @@
 +// Licensed to the .NET Foundation under one or more agreements.
 +// The .NET Foundation licenses this file to you under the MIT license.
 +
@@ -2706,6 +3538,53 @@ index 000000000..dcb10a517
 +    if (result != -1)
 +        fcntl(result, F_SETFD, FD_CLOEXEC);
 +    return result;
++}
++
++#include <errno.h>
++#include <stdio.h>
++#include <sys/mman.h>
++
++// The PS5 kernel now and then refuses a protection change that makes memory executable (mprotect, or a fixed mmap
++// with PROT_EXEC, fails with EPERM) and accepts the identical call a millisecond later. The runtime treats such a
++// failure as out of memory, which is fatal when it hits a new code heap or a stub page. Retry EPERM a few times with
++// a short back-off; a retry is logged to stderr so it stays visible.
++#define MINIPAL_PS5_EPERM_ATTEMPTS 8
++
++static inline void minipal_ps5_eperm_backoff(const char* what, void* addr, size_t size, int prot, int attempt)
++{
++    if (attempt == 1)
++        fprintf(stderr, "ps5: %s(%p, 0x%zx, prot %d) refused (EPERM), retrying\n", what, addr, size, prot);
++    usleep(1000 * attempt);
++}
++
++static inline int minipal_ps5_mprotect(void* addr, size_t size, int prot)
++{
++    for (int attempt = 1; ; attempt++)
++    {
++        int result = mprotect(addr, size, prot);
++        if (result == 0 || errno != EPERM || attempt == MINIPAL_PS5_EPERM_ATTEMPTS)
++        {
++            if (result == 0 && attempt > 1)
++                fprintf(stderr, "ps5: mprotect(%p, 0x%zx, prot %d) succeeded on attempt %d\n", addr, size, prot, attempt);
++            return result;
++        }
++        minipal_ps5_eperm_backoff("mprotect", addr, size, prot, attempt);
++    }
++}
++
++static inline void* minipal_ps5_mmap(void* addr, size_t size, int prot, int flags, int fd, off_t offset)
++{
++    for (int attempt = 1; ; attempt++)
++    {
++        void* result = mmap(addr, size, prot, flags, fd, offset);
++        if (result != MAP_FAILED || errno != EPERM || attempt == MINIPAL_PS5_EPERM_ATTEMPTS)
++        {
++            if (result != MAP_FAILED && attempt > 1)
++                fprintf(stderr, "ps5: mmap(%p, 0x%zx, prot %d) succeeded on attempt %d\n", addr, size, prot, attempt);
++            return result;
++        }
++        minipal_ps5_eperm_backoff("mmap", addr, size, prot, attempt);
++    }
 +}
 +#endif // __PROSPERO__
 +
