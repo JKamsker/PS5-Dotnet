@@ -28,7 +28,7 @@ Checked or a Release runtime.
 | Path | What |
 |---|---|
 | `runtime/` | `dotnet/runtime` at tag `v10.0.16` (e90aefe1c), with the PS5 changes applied (not committed) |
-| `patches/dotnet-runtime-v10.0.16-ps5.patch` | All runtime changes as one patch (58 files, new files included) |
+| `patches/dotnet-runtime-v10.0.16-ps5.patch` | All runtime changes as one patch (59 files, new files included) |
 | `build-env/` | Docker image `ps5-dotnet-port`: Ubuntu 24.04, clang/lld/cmake, ps5-payload-sdk v0.45, ICU headers, `ps5-clang` wrapper |
 | `thirdparty/openssl/`, `thirdparty/icu/` | Static OpenSSL 3.5.10 and ICU 77.1 for the payload (`build.sh`, link test, notes). Output in the build volume under `/work/thirdparty` |
 | `stage-data.sh` | Stage the data a payload lacks into `../out/dotnet`: `zoneinfo/`, `ssl/cert.pem` (Mozilla CA bundle), `icu/icudt77l.dat` |
@@ -37,9 +37,11 @@ Checked or a Release runtime.
 | `build-clr.sh`, `ninja-k.sh` | Configure the native build; build targets with ninja |
 | `build-managed.sh` | Build CoreLib and the shared framework for `freebsd-x64` |
 | `stage.sh` | Build `ps5host` and copy the host and framework to `../out/` |
+| `crossgen.sh`, `crossgen-app.sh` | Compile the framework, ASP.NET Core and apps to ReadyToRun for `freebsd-x64` with the official crossgen2 10.0.16 |
 | `deploy.py`, `wfm.py` | Upload the framework/apps/data, write the host config, run the host, stream its log, kill it (`wfm.py`: Web File Manager client) |
 | `tests/` | Host unit tests that run on the PC: `port/dock.sh tests/run-host-tests.sh` (component dependency resolution, runtimeconfig reader) |
 | `run-suite.sh` | One full conformance run on the console plus a LAN load test from the PC: `port/run-suite.sh release 20` |
+| `soak.sh` | Long run of `samples/web` under LAN load, sampling `/info` once a minute: `port/soak.sh release 30` |
 | `app-swap-demo.sh` | Update an app by replacing only its files: builds `samples/web` as app-v1, then app-v2, and prints `GET /version` after each |
 
 ## Build from scratch
@@ -70,7 +72,16 @@ port/dock.sh stage-data.sh
 FLAVOR=Release port/dock.sh build-clr.sh        # stops at the vxsort targets, like Checked
 FLAVOR=Release port/dock.sh build-managed.sh
 FLAVOR=Release port/dock.sh stage.sh            # -> out/ps5host-release.elf, out/dotnet/release/System.Private.CoreLib.dll
+
+# 4d. ReadyToRun (after both stage.sh runs; ~30 s): framework + Checked CoreLib, ASP.NET Core, Release CoreLib
+port/dock.sh crossgen.sh                        # -> out/dotnet/{shared,aspnetcore,release}-r2r
+port/crossgen-app.sh samples/web/out web        # an app, plugins/ included -> out/apps/web-r2r
 ```
+
+ReadyToRun uses the official `microsoft.netcore.app.crossgen2.linux-x64` package of the same version (downloaded into
+the build volume on first use) with `--targetos:freebsd`. The ASP.NET Core assemblies arrive as Linux ReadyToRun
+images; crossgen2 compiles their IL again for FreeBSD. An assembly crossgen2 rejects is copied unchanged and runs on
+the JIT.
 
 Builds run in the docker volume `ps5-dotnet-work`, a Linux filesystem; Windows bind mounts are far too slow for a
 build. The source tree stays on Windows, read-only at `/src`. `dock.sh` writes `git status` of `runtime/` to
@@ -94,6 +105,8 @@ python port/deploy.py app samples/web/out web    # -> /data/dotnet/apps/web
 python port/deploy.py conf web aspnetcore=1      # writes /data/dotnet/ps5host.conf
 python port/deploy.py run 3600                   # sends out/ps5host.elf to elfldr :9021, streams the log (TCP :5100)
 python port/deploy.py release                    # Release CoreLib -> /data/dotnet/release (once per build)
+python port/deploy.py r2r                        # ReadyToRun builds -> /data/dotnet/{shared,aspnetcore,release}-r2r (~50 s)
+python port/deploy.py conf web aspnetcore=1 r2r=1   # ...and use them (an IL-only app works too; R2R apps: crossgen-app.sh)
 FLAVOR=release python port/deploy.py run 3600    # the same app on the Release runtime (out/ps5host-release.elf)
 curl http://10.0.0.148:5000/info
 curl -X POST -H "X-Shutdown-Token: $TOKEN" http://10.0.0.148:5000/shutdown   # if env.SHUTDOWN_TOKEN is set; or: python port/deploy.py kill
@@ -154,6 +167,11 @@ distro-agnostic `dlopen` shim). P/Invokes into those libraries go through `PINVO
 - `ps5env.cpp` sets the platform defaults listed above; `runtimeconfig.cpp` reads the app's runtime properties.
 - `ps5compat.c` supplies what the SDK libc lacks: getline/getdelim, waitid, the getgrent family and
   `dl_iterate_phdr`.
+- `ps5syscalls.c` replaces 15 of the SDK libc's **raw syscall stubs** (`openat`, `mkdirat`, `unlinkat`, `fstatat`,
+  `link`, `symlink`, `mkfifo`, `readlink`, `futimens`, `utimensat`, `statfs`, `fstatfs`, `getfsstat`, `pathconf`,
+  `dup`), linked in with `-Wl,--wrap`. The SDK implements about 230 libc functions as a bare `syscall` instruction
+  that ignores the carry flag: a failed call returns the error number as its result and leaves `errno` alone, so
+  `openat` failing with ENOENT returns "fd 2". The wrappers check the flag and return -1 with `errno` set.
 - Before the runtime starts, the host reopens fds 0–2 if they are closed, because a payload starts without them.
 - `componentdeps.cpp` answers the `libhostpolicy` P/Invokes behind `AssemblyDependencyResolver`
   (`corehost_resolve_component_dependencies`, `corehost_set_error_writer`). It reads the plugin's `.deps.json`:
@@ -180,10 +198,11 @@ distro-agnostic `dlopen` shim). P/Invokes into those libraries go through `PINVO
 | JIT memory | `minipal_ps5_mprotect`/`minipal_ps5_mmap` (`minipal/ps5.h`) retry EPERM up to 8 times (1, 2, 3… ms apart), used for committing double-mapped code pages, thunk templates, and the PAL's `VirtualAlloc(MEM_COMMIT)`/`VirtualProtect`; each retry is logged (`ps5: mprotect(...) refused (EPERM), retrying`) | The kernel now and then refuses to make a page executable and accepts the identical call ~1 ms later: 4–9 times in a 3-minute conformance run, every time on the 2nd attempt. Before, a refused commit of a new code heap's first page killed the runtime (`CreateCodeHeap` assert `heapSize >= initialRequestSize` on Checked, out of memory on Release). `native/probes/execprobe` committed 1 GiB of executable memory five ways (RWX, reserve+RX, shm double mapping) without hitting a limit, so it is not a quota |
 | Names | `pthread_set_name_np` | No `pthread_setname_np` |
 | Process | `GetProcInfo`: `KERN_PROC_PROC` for all processes, `KERN_PROC_PID` without threads as fallback; entries repacked by `ki_structsize`; `WorkingSet` = `ki_rssize` × page size | `KERN_PROC_ALL` and `KERN_PROC_PID\|INC_THREAD` → ENOENT; the kernel's `kinfo_proc` is 1096 bytes, the SDK's 1088; `ki_rssize` is in pages (upstream multiplied nothing) |
-| Files | `HAVE_FUTIMENS`/`HAVE_UTIMENSAT` forced off (`futimes` used) | Broken stubs: return 3 / 13 with errno 0, so `File.Copy` hit an assert (`native/probes/sysprobe`) |
+| Files | `HAVE_FUTIMENS`/`HAVE_UTIMENSAT` forced off (`futimes` used) | They returned 3 / 13 with errno 0, so `File.Copy` hit an assert (`native/probes/sysprobe`): the SDK's raw stubs returning an error number (see `ps5syscalls.c`; now fixed, the switch stays) |
 | Files | **inotify emulation** `pal_inotify_ps5.c`: a pipe fed by a thread that rescans watched directories every 250 ms | No inotify in the kernel; `FileSystemWatcher` now works unchanged (create/change/rename/delete) |
 | Files | `msync`: retry without `MS_INVALIDATE` on EBUSY | The kernel refuses `MS_INVALIDATE` (`ipcprobe`); `MemoryMappedView.Flush` passes it |
 | IPC | `DOTNET_NAMED_PIPE_DIR` overrides the named-pipe socket folder | Unix sockets bind on `/system_tmp` (tmpfs) but not on `/data` (EOPNOTSUPP) |
+| IPC | Global-scope shared memory (named `Mutex` with `Global\`) under `/system_tmp/` instead of `/tmp/` (`pal.cpp`) | A payload has no `/tmp`. User-scope named mutexes use `$HOME` as on FreeBSD |
 | Interop | `libc`, `libm`, `libpthread`, `libdl`, `libkernel*`... load as `dlopen(NULL)` (`pal/src/loader/module.cpp`) | A payload can't `dlopen` system libraries by name; the global handle finds their exports |
 | Net | `net.inet.*.pcblist` loops stop on errors other than ENOMEM; missing `/etc/resolv.conf` (no `/etc` at all) is "no DNS info" | The sysctls don't exist (ENOENT looped forever); `DirectoryNotFoundException` wasn't caught |
 | Names | `gethostname` → `$HOSTNAME` when empty | The console has no host name |
@@ -217,6 +236,22 @@ allow ~7 400 req/s, and both runtimes sit there. The loopback numbers are the co
 server share its 5 CPUs). Working set at the start of the ASP.NET group: 303 MiB Checked, 163 MiB Release; at the end
 of the run: 398 MiB / 231 MiB. The Release `/plaintext` run had one 236 ms outlier (max); p99 stayed at 7.1 ms.
 
+**With ReadyToRun** (`crossgen.sh`: framework, ASP.NET Core and the app compiled for freebsd-x64; `conf ... r2r=1`),
+Release runtime, same suite:
+
+| | JIT only | ReadyToRun |
+|---|---|---|
+| Host start → runtime initialized | 245 ms | 234 ms |
+| Host start → Kestrel listening | 1.3 s | **0.54 s** (0.45 s in a shorter run) |
+| First request over the LAN (cold `/plaintext`) | 0.76 s | **0.24 s** |
+| On-console loopback `/plaintext` / `/json` | 43 957 / 48 989 req/s | 45 642 / **59 958** req/s |
+| LAN `/plaintext` / `/json` | 7 194 / 7 380 req/s | 7 380 / 7 199 req/s (round-trip bound) |
+| Roslyn compile + run (plugin, collectible ALC: JIT either way) | 9.9 s | 6.3 s |
+| Exec-page EPERM retries in the run | 2–9 | 5 |
+
+That run passed 158 of 160 checks; the two failures were the TCP listeners and the named `Mutex`, which was fixed
+right after (see `ps5syscalls.c`) and passes in the IPC group on its own.
+
 App update without touching the host or framework (`port/app-swap-demo.sh release`): only the app folder's 6 files
 are uploaded, and `GET /version` changes from `{"build":"app-v1","mvid":"d40785f2-…"}` to
 `{"build":"app-v2","mvid":"4be1fffa-…"}`. Plugins swap in-process too (conformance "swap code: unload v1, load v2").
@@ -226,18 +261,16 @@ are uploaded, and `GET /version` changes from `{"build":"app-v1","mvid":"d40785f
 Conformance (`samples/conformance`, run with `python port/deploy.py conf conformance` + `run`; `env.CONFORMANCE_ONLY=ipc`
 picks groups, `env.CONFORMANCE_STACKS=1` prints full exceptions):
 - **Active TCP listeners / connections** (`IPGlobalProperties`) throw: the kernel has no `net.inet.tcp.pcblist`.
-- **Cross-process named `Mutex`**: the PAL's lock directory `$HOME/.dotnet/corefx/Runtime/SharedMemory/.dotnet` can't be
-  opened right after it is created (ENOENT), although the same `mkdirat`/`openat`/`flock`/`mmap` sequence works in
-  `native/probes/ipcprobe`. Not yet understood. Process-local synchronization is unaffected.
 - **Unix domain sockets on `/data`**: EOPNOTSUPP. Bind them under `/system_tmp` (named pipes already go there).
-- **`mkfifo`** is a broken stub (returns 45, errno 0).
+- **`mkfifo`** fails with EOPNOTSUPP (before `ps5syscalls.c` it returned 45, the error number, as its result).
 
 Other:
 - **Unexplained silent stops:** in 2 of 8 full-suite runs since the retry fix (once Checked during the crypto group, once Release after
   the ASP.NET group) the payload stopped without any message. That was before the crash reporter existed; the next
   one should be reported in the log. If nothing is reported, the kernel killed the process (SIGKILL).
 - **`Process.Threads`** lists 1 thread: the kernel refuses `KERN_PROC_PID | KERN_PROC_INC_THREAD`.
-- **Startup is all JIT:** ReadyToRun images compiled for freebsd-x64 would cut the remaining ~1 s.
+- **ReadyToRun in plugins:** code in a collectible `AssemblyLoadContext` runs on the JIT even from an R2R image
+  (CoreCLR does not use R2R code for collectible assemblies), so Roslyn in the plugin check still takes ~6 s.
 - **Soak test:** the 30–60 min soak from issue #1 needs a console woken by hand; after a network wake it rests
   itself after ~5 minutes.
 - **DNS** has no `/etc/hosts` or `/etc/resolv.conf`; only `localhost` was tested (conformance stays on loopback).

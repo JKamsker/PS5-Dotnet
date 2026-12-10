@@ -203,14 +203,14 @@ index 4be3bbe8b..ba5753909 100644
  endif()
 diff --git a/src/coreclr/hosts/ps5host/CMakeLists.txt b/src/coreclr/hosts/ps5host/CMakeLists.txt
 new file mode 100644
-index 000000000..af7e8bbbe
+index 000000000..cada037a5
 --- /dev/null
 +++ b/src/coreclr/hosts/ps5host/CMakeLists.txt
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,44 @@
 +# PS5 payload host: one static ELF with the runtime, the JIT and the native library shims.
 +project(ps5host)
 +
-+add_executable_clr(ps5host ps5host.cpp ps5env.cpp runtimeconfig.cpp componentdeps.cpp crashreport.cpp ps5compat.c)
++add_executable_clr(ps5host ps5host.cpp ps5env.cpp runtimeconfig.cpp componentdeps.cpp crashreport.cpp ps5compat.c ps5syscalls.c)
 +
 +# Same native libs the single-file host links on Unix, minus GSSAPI (not available on PS5).
 +# OpenSSL is linked statically (port/thirdparty/openssl).
@@ -243,6 +243,12 @@ index 000000000..af7e8bbbe
 +    -Wl,-u,g_dacTable
 +    -Wl,-u,MetaDataGetDispenser
 +    -Wl,-u,DotNetRuntimeContractDescriptor)
++
++# The SDK's raw syscall stubs for these ignore errors (see ps5syscalls.c): link the error-checking versions instead.
++foreach(stub openat mkdirat unlinkat fstatat link symlink mkfifo readlink futimens utimensat statfs fstatfs getfsstat
++        pathconf dup)
++    target_link_options(ps5host PRIVATE -Wl,--wrap=${stub})
++endforeach()
 +
 +install_clr(TARGETS ps5host DESTINATIONS . COMPONENT runtime)
 diff --git a/src/coreclr/hosts/ps5host/componentdeps.cpp b/src/coreclr/hosts/ps5host/componentdeps.cpp
@@ -1678,6 +1684,92 @@ index 000000000..751832964
 +    // A payload that returns from main lingers; _exit ends it.
 +    _exit(Run(cfg));
 +}
+diff --git a/src/coreclr/hosts/ps5host/ps5syscalls.c b/src/coreclr/hosts/ps5host/ps5syscalls.c
+new file mode 100644
+index 000000000..7f1f9d251
+--- /dev/null
++++ b/src/coreclr/hosts/ps5host/ps5syscalls.c
+@@ -0,0 +1,80 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++// Error-checking replacements for raw system call stubs of the ps5-payload-sdk libc.
++//
++// The SDK's libc.a implements about 230 functions (openat, mkdirat, readlink, statfs, ...) as a bare `syscall`
++// instruction. They ignore the carry flag the kernel uses to signal failure, so a failed call returns the error number
++// as if it were a result and leaves errno alone: openat() that fails with ENOENT returns "file descriptor 2". The
++// functions below are linked in their place (-Wl,--wrap=<name>, see CMakeLists.txt) for every stub the runtime calls.
++// The syscall numbers are the ones the SDK stubs use (FreeBSD 11 ABI: struct stat and struct statfs of that era).
++#include <errno.h>
++#include <fcntl.h>
++#include <stdarg.h>
++#include <sys/types.h>
++
++enum
++{
++    SysLink = 9,
++    SysDup = 41,
++    SysSymlink = 57,
++    SysReadlink = 58,
++    SysMkfifo = 132,
++    SysPathconf = 191,
++    SysGetfsstat = 395,
++    SysStatfs = 396,
++    SysFstatfs = 397,
++    SysFstatat = 493,
++    SysMkdirat = 496,
++    SysOpenat = 499,
++    SysUnlinkat = 503,
++    SysFutimens = 546,
++    SysUtimensat = 547,
++};
++
++// The kernel sets the carry flag on failure and returns the error number in rax.
++static long Ps5Syscall(long number, long a1, long a2, long a3, long a4)
++{
++    register long r10 __asm__("r10") = a4;
++    unsigned char failed;
++    __asm__ volatile("syscall\n\tsetc %1"
++                     : "+a"(number), "=q"(failed), "+D"(a1), "+S"(a2), "+d"(a3), "+r"(r10)
++                     :
++                     : "rcx", "r8", "r9", "r11", "memory", "cc");
++    if (failed)
++    {
++        errno = (int)number;
++        return -1;
++    }
++    return number;
++}
++
++#define PS5_SYSCALL(number, a1, a2, a3, a4) Ps5Syscall((number), (long)(a1), (long)(a2), (long)(a3), (long)(a4))
++
++int __wrap_openat(int fd, const char* path, int flags, ...)
++{
++    int mode = 0;
++    if (flags & O_CREAT)
++    {
++        va_list args;
++        va_start(args, flags);
++        mode = va_arg(args, int);
++        va_end(args);
++    }
++    return (int)PS5_SYSCALL(SysOpenat, fd, path, flags, mode);
++}
++
++int __wrap_mkdirat(int fd, const char* path, mode_t mode) { return (int)PS5_SYSCALL(SysMkdirat, fd, path, mode, 0); }
++int __wrap_unlinkat(int fd, const char* path, int flag) { return (int)PS5_SYSCALL(SysUnlinkat, fd, path, flag, 0); }
++int __wrap_fstatat(int fd, const char* path, void* buf, int flag) { return (int)PS5_SYSCALL(SysFstatat, fd, path, buf, flag); }
++int __wrap_link(const char* path, const char* target) { return (int)PS5_SYSCALL(SysLink, path, target, 0, 0); }
++int __wrap_symlink(const char* target, const char* path) { return (int)PS5_SYSCALL(SysSymlink, target, path, 0, 0); }
++int __wrap_mkfifo(const char* path, mode_t mode) { return (int)PS5_SYSCALL(SysMkfifo, path, mode, 0, 0); }
++ssize_t __wrap_readlink(const char* path, char* buf, size_t size) { return PS5_SYSCALL(SysReadlink, path, buf, size, 0); }
++int __wrap_futimens(int fd, const void* times) { return (int)PS5_SYSCALL(SysFutimens, fd, times, 0, 0); }
++int __wrap_utimensat(int fd, const char* path, const void* times, int flag) { return (int)PS5_SYSCALL(SysUtimensat, fd, path, times, flag); }
++int __wrap_statfs(const char* path, void* buf) { return (int)PS5_SYSCALL(SysStatfs, path, buf, 0, 0); }
++int __wrap_fstatfs(int fd, void* buf) { return (int)PS5_SYSCALL(SysFstatfs, fd, buf, 0, 0); }
++int __wrap_getfsstat(void* buf, long size, int mode) { return (int)PS5_SYSCALL(SysGetfsstat, buf, size, mode, 0); }
++long __wrap_pathconf(const char* path, int name) { return PS5_SYSCALL(SysPathconf, path, name, 0, 0); }
++int __wrap_dup(int fd) { return (int)PS5_SYSCALL(SysDup, fd, 0, 0, 0); }
 diff --git a/src/coreclr/hosts/ps5host/runtimeconfig.cpp b/src/coreclr/hosts/ps5host/runtimeconfig.cpp
 new file mode 100644
 index 000000000..f3d82455f
@@ -1995,7 +2087,7 @@ index d72fbad95..fcfc30ec6 100644
  #define FPREG_StatusWord(uc)    FPSTATE(uc)->sv_env.en_sw
  #define FPREG_TagWord(uc)       FPSTATE(uc)->sv_env.en_tw
 diff --git a/src/coreclr/pal/src/init/pal.cpp b/src/coreclr/pal/src/init/pal.cpp
-index 64fffbef6..fe0b123b5 100644
+index 64fffbef6..3932cd461 100644
 --- a/src/coreclr/pal/src/init/pal.cpp
 +++ b/src/coreclr/pal/src/init/pal.cpp
 @@ -266,11 +266,12 @@ InitializeDefaultStackSize()
@@ -2013,6 +2105,19 @@ index 64fffbef6..fe0b123b5 100644
          g_defaultStackSize = 1536 * 1024;
      }
  #endif // ENSURE_PRIMARY_STACK_SIZE
+@@ -1189,6 +1190,12 @@ static BOOL INIT_SharedFilesPath(void)
+     }
+ #endif // __APPLE__
+ 
++#if defined(TARGET_PS5)
++    // A PS5 payload has no /tmp: global-scope shared memory and lock files go to the console's tmpfs, where the
++    // host also puts named pipes (DOTNET_NAMED_PIPE_DIR).
++    return gSharedFilesPath->Set("/system_tmp/");
++#endif
++
+     // If we are here, then we are not in sandbox mode, resort to TEMP_DIRECTORY_PATH as shared files path
+     return gSharedFilesPath->Set(TEMP_DIRECTORY_PATH);
+ 
 diff --git a/src/coreclr/pal/src/loader/module.cpp b/src/coreclr/pal/src/loader/module.cpp
 index 76fdb966a..7462d3965 100644
 --- a/src/coreclr/pal/src/loader/module.cpp

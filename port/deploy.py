@@ -5,10 +5,13 @@ Usage (from Git Bash: prefix with MSYS_NO_PATHCONV=1):
   python port/deploy.py aspnetcore                upload out/dotnet/aspnetcore -> /data/dotnet/aspnetcore
   python port/deploy.py data                      upload tzdata, CA bundle and ICU data (zoneinfo/, ssl/, icu/; see stage-data.sh)
   python port/deploy.py release                   upload the Release CoreLib (out/dotnet/release -> /data/dotnet/release)
+  python port/deploy.py r2r                       upload the ReadyToRun builds from crossgen.sh (out/dotnet/*-r2r ->
+                                                  /data/dotnet/shared-r2r, aspnetcore-r2r, release-r2r)
   python port/deploy.py app <dir> <name>          upload an app folder -> /data/dotnet/apps/<name> (top-level files always;
                                                   subfolders such as plugins/ only when changed)
   python port/deploy.py conf <name> [k=v ...]     write /data/dotnet/ps5host.conf for app <name>, and ps5host.release.conf
-                                                  (Release CoreLib first); aspnetcore=1 adds the ASP.NET Core folder
+                                                  (Release CoreLib first); aspnetcore=1 adds the ASP.NET Core folder,
+                                                  r2r=1 uses the ReadyToRun folders instead of the IL ones
   python port/deploy.py ls <remote dir>            list a folder on the console
   python port/deploy.py run [seconds]             start the host and stream its log: out/ps5host.elf, or with
                                                   FLAVOR=release out/ps5host-release.elf. Sent to elfldr :9021; if
@@ -151,16 +154,17 @@ def write_remote_text(remote_path, text):
 
 
 def cmd_conf(name, *pairs):
-    framework = f"{REMOTE_ROOT}/shared"
-    if any(p == "aspnetcore=1" for p in pairs):
-        framework += f":{REMOTE_ROOT}/aspnetcore"
-        pairs = tuple(p for p in pairs if p != "aspnetcore=1")
+    suffix = "-r2r" if "r2r=1" in pairs else ""
+    framework = f"{REMOTE_ROOT}/shared{suffix}"
+    if "aspnetcore=1" in pairs:
+        framework += f":{REMOTE_ROOT}/aspnetcore{suffix}"
+    pairs = tuple(p for p in pairs if p not in ("aspnetcore=1", "r2r=1"))
     lines = [f"app={REMOTE_ROOT}/apps/{name}/{name}.dll", f"framework={framework}",
              f"log_listen={LOG_PORT}", "log_wait_s=20", f"log_file={REMOTE_ROOT}/logs/ps5host.log"]
     lines += list(pairs)
     write_remote_text(f"{REMOTE_ROOT}/ps5host.conf", "\n".join(lines) + "\n")
     # Read on top of ps5host.conf by the Release host only: its CoreLib must match the Release runtime.
-    write_remote_text(f"{REMOTE_ROOT}/ps5host.release.conf", f"framework={REMOTE_ROOT}/release:{framework}\n")
+    write_remote_text(f"{REMOTE_ROOT}/ps5host.release.conf", f"framework={REMOTE_ROOT}/release{suffix}:{framework}\n")
 
 
 def launch(elf_path):
@@ -175,8 +179,9 @@ def launch(elf_path):
         try:
             ensure_dir(PLDMGR_DIR)
             existing = (remote_listing(PLDMGR_DIR) or {}).get(name)
-            if not is_current(elf_path, existing):
+            if FORCE or not is_current(elf_path, existing):
                 put_with_retry(elf_path, PLDMGR_DIR)
+                print(f"uploaded {name} to {PLDMGR_DIR}")
         finally:
             wfm_stop()
         print(pldmgr_load(f"{PLDMGR_DIR}/{name}").strip())
@@ -255,6 +260,9 @@ def main(argv):
             upload_dir(os.path.join(ROOT, "out", "dotnet", "aspnetcore"), f"{REMOTE_ROOT}/aspnetcore")
         elif cmd == "release":
             upload_dir(os.path.join(ROOT, "out", "dotnet", "release"), f"{REMOTE_ROOT}/release")
+        elif cmd == "r2r":
+            for sub in ("shared-r2r", "aspnetcore-r2r", "release-r2r"):
+                upload_dir(os.path.join(ROOT, "out", "dotnet", sub), f"{REMOTE_ROOT}/{sub}")
         elif cmd == "app":
             # Top-level files always (small; same-size rebuilds are common); plugins/ etc. only when changed.
             upload_dir(args[0], f"{REMOTE_ROOT}/apps/{args[1]}", force=True, force_subdirs=False)
